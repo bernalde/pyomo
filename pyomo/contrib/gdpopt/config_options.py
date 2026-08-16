@@ -409,7 +409,8 @@ def _add_oa_configs(CONFIG):
             description="""
             Use optimality-based bounds tightening rather than feasibility-based
             bounds tightening to compute disjunctive variable bounds. The OBBT
-            subproblems are solved with 'mip_solver'. False by default.""",
+            subproblems are solved with 'mip_solver', which must be a
+            non-persistent solver interface. False by default.""",
             domain=bool,
         ),
     )
