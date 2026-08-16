@@ -152,7 +152,13 @@ class TestDisjunctiveBoundsWiring(unittest.TestCase):
 )
 class TestGLOAWithDisjunctiveBounds(unittest.TestCase):
     """Solve a small nonconvex GDP through GLOA with disjunctive bound
-    computation enabled, exercising the full affine-cut path."""
+    computation enabled, exercising the full affine-cut path.
+
+    A local NLP solver is sound for these runs: with either disjunct
+    fixed, the subproblem is convex (one convex feasible region plus a
+    linear objective), so ipopt's local solves are globally optimal and
+    GLOA's convergence guarantee holds. Keep the subproblems convex if
+    this model is ever changed."""
 
     def make_model(self):
         m = ConcreteModel()
