@@ -391,8 +391,13 @@ def _add_oa_configs(CONFIG):
         ConfigValue(
             default=False,
             description="""
-        Calculate special disjunctive variable bounds for GLOA.
-        False by default.""",
+        Calculate disjunctive variable bounds on the discrete problem before
+        it is transformed to a MILP. The bounds are computed with
+        feasibility-based bounds tightening (or optimality-based bounds
+        tightening if 'obbt_disjunctive_bounds' is True) and are used by GLOA
+        to tighten the McCormick relaxations from which affine cuts are
+        generated. Disjuncts proven infeasible during the bounds computation
+        are pruned. False by default.""",
             domain=bool,
         ),
     )
@@ -402,8 +407,9 @@ def _add_oa_configs(CONFIG):
             default=False,
             description="""
             Use optimality-based bounds tightening rather than feasibility-based
-            bounds tightening to compute disjunctive variable bounds. False by
-            default.""",
+            bounds tightening to compute disjunctive variable bounds. The OBBT
+            subproblems are solved with 'mip_solver', which must be a
+            non-persistent solver interface. False by default.""",
             domain=bool,
         ),
     )
