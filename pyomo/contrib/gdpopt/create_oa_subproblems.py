@@ -78,6 +78,23 @@ def initialize_discrete_problem(util_block, subprob_util_block, config, solver):
         if c.body.polynomial_degree() not in (1, 0):
             c.deactivate()
 
+    # Optionally compute disjunctive variable bounds. This must happen while
+    # the clone is still a GDP: the transformation below deactivates the
+    # Disjuncts, leaving nothing for the bounds computation to work on. The
+    # resulting bounds persist on the (deactivated) Disjuncts, where GLOA's
+    # affine cut generation reads them through `disjunctive_bounds` to tighten
+    # the McCormick relaxations. Disjuncts proven infeasible by the bounds
+    # computation are pruned (deactivated with their indicator fixed to False).
+    if config.calc_disjunctive_bounds:
+        config.logger.info(
+            'Computing disjunctive variable bounds using %s'
+            % ('OBBT' if config.obbt_disjunctive_bounds else 'FBBT')
+        )
+        TransformationFactory('contrib.compute_disj_var_bounds').apply_to(
+            discrete,
+            solver=config.mip_solver if config.obbt_disjunctive_bounds else None,
+        )
+
     # Transform to a MILP
     TransformationFactory(config.discrete_problem_transformation).apply_to(discrete)
     add_transformed_boolean_variable_list(discrete_problem_util_block)
