@@ -61,6 +61,11 @@ def initialize_discrete_problem(util_block, subprob_util_block, config, solver):
     """
     Calls the specified transformation (by default bigm) on the original
     model and removes nonlinear constraints to create a MILP discrete problem.
+
+    If config.calc_disjunctive_bounds is True, disjunctive variable bounds
+    are computed (FBBT by default, OBBT if config.obbt_disjunctive_bounds is
+    set) on the clone before it is transformed, and disjuncts proven
+    infeasible by that computation are pruned.
     """
     config.logger.info("---Starting GDPopt initialization---")
     # clone the original model
