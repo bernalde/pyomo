@@ -33,6 +33,7 @@ from pyomo.core.expr.numvalue import native_types
 from pyomo.gdp import Disjunct, Disjunction
 from pyomo.gdp.util import _parent_disjunct
 from pyomo.opt import SolverFactory
+from pyomo.repn import generate_standard_repn
 
 
 class _DoNothing:
@@ -112,7 +113,7 @@ def move_nonlinear_objective_to_constraints(util_block, logger):
     discrete_obj = next(
         m.component_data_objects(Objective, descend_into=True, active=True)
     )
-    if discrete_obj.polynomial_degree() in (1, 0):
+    if generate_standard_repn(discrete_obj.expr).is_linear():
         # Nothing to move
         return None
 

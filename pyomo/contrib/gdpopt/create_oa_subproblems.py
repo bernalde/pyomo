@@ -24,6 +24,7 @@ from pyomo.contrib.gdpopt.util import (
     move_nonlinear_objective_to_constraints,
 )
 from pyomo.gdp.disjunct import Disjunct, Disjunction
+from pyomo.repn import generate_standard_repn
 from pyomo.util.vars_from_expressions import get_vars_from_components
 
 
@@ -75,7 +76,7 @@ def initialize_discrete_problem(util_block, subprob_util_block, config, solver):
     for c in discrete.component_data_objects(
         Constraint, active=True, descend_into=(Block, Disjunct)
     ):
-        if c.body.polynomial_degree() not in (1, 0):
+        if not generate_standard_repn(c.body).is_linear():
             c.deactivate()
 
     # Transform to a MILP
