@@ -36,6 +36,7 @@ from pyomo.core import Constraint, Block, NonNegativeIntegers, Objective, value
 from pyomo.core.expr.numvalue import is_potentially_variable
 from pyomo.core.expr.visitor import identify_variables
 from pyomo.opt.base import SolverFactory
+from pyomo.repn import generate_standard_repn
 
 
 @SolverFactory.register(
@@ -154,7 +155,7 @@ class GDP_GLOA_Solver(_GDPoptAlgorithm, _OAAlgorithmMixIn):
         ):
             disjunctive_var_bounds = disjunctive_bounds(constr.parent_block())
 
-            if constr.body.polynomial_degree() in (1, 0):
+            if generate_standard_repn(constr.body).is_linear():
                 continue
 
             vars_in_constr = list(identify_variables(constr.body))
