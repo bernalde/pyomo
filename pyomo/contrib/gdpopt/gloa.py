@@ -28,6 +28,7 @@ from pyomo.contrib.gdpopt.oa_algorithm_utils import _OAAlgorithmMixIn
 from pyomo.contrib.gdpopt.solve_discrete_problem import solve_MILP_discrete_problem
 from pyomo.contrib.gdpopt.util import (
     _add_bigm_constraint_to_transformed_model,
+    is_affine,
     time_code,
 )
 from pyomo.contrib.mcpp.pyomo_mcpp import McCormick as mc, MCPP_Error
@@ -154,7 +155,7 @@ class GDP_GLOA_Solver(_GDPoptAlgorithm, _OAAlgorithmMixIn):
         ):
             disjunctive_var_bounds = disjunctive_bounds(constr.parent_block())
 
-            if constr.body.polynomial_degree() in (1, 0):
+            if is_affine(constr.body):
                 continue
 
             vars_in_constr = list(identify_variables(constr.body))
