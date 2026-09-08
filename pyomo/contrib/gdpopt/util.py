@@ -85,14 +85,30 @@ class SuppressInfeasibleWarning:
         logger.removeFilter(self.warning_filter)
 
 
+def is_affine(expr):
+    """Return True if ``expr`` is affine in the model variables.
+
+    Standard representations correctly classify expressions whose coefficients
+    contain mutable parameters, for which ``polynomial_degree()`` can return
+    ``None``. Conversely, ``polynomial_degree()`` recognizes affine
+    ``Expr_if`` expressions with fixed-variable conditions that standard
+    representations retain as nonlinear expressions. Either result is
+    sufficient to establish that an expression is affine.
+    """
+    return generate_standard_repn(expr).is_linear() or expr.polynomial_degree() in (
+        1,
+        0,
+    )
+
+
 def solve_continuous_problem(m, config):
     logger = config.logger
     logger.info('Problem has no discrete decisions.')
     obj = next(m.component_data_objects(Objective, active=True))
     if any(
-        c.body.polynomial_degree() not in (1, 0)
+        not is_affine(c.body)
         for c in m.component_data_objects(Constraint, active=True, descend_into=Block)
-    ) or obj.polynomial_degree() not in (1, 0):
+    ) or not is_affine(obj.expr):
         logger.info(
             "Your model is an NLP (nonlinear program). "
             "Using NLP solver %s to solve." % config.nlp_solver
@@ -113,7 +129,7 @@ def move_nonlinear_objective_to_constraints(util_block, logger):
     discrete_obj = next(
         m.component_data_objects(Objective, descend_into=True, active=True)
     )
-    if generate_standard_repn(discrete_obj.expr).is_linear():
+    if is_affine(discrete_obj.expr):
         # Nothing to move
         return None
 

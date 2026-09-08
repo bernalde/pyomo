@@ -13,7 +13,7 @@ from unittest.mock import patch
 import pyomo.environ as pyo
 from pyomo.common import unittest
 from pyomo.contrib.gdpopt.create_oa_subproblems import add_util_block
-from pyomo.contrib.gdpopt.util import move_nonlinear_objective_to_constraints
+from pyomo.contrib.gdpopt.util import is_affine, move_nonlinear_objective_to_constraints
 from pyomo.gdp import Disjunction
 from pyomo.opt import TerminationCondition
 from pyomo.repn import generate_standard_repn
@@ -35,7 +35,9 @@ class TestGLOAAffineMutableParameterExpressions(unittest.TestCase):
         m.choose_x = Disjunction(expr=[[m.x == 1], [m.x == 9]])
         m.obj = pyo.Objective(expr=m.x / m.crf, sense=pyo.maximize)
 
+        self.assertIsNone(m.obj.expr.polynomial_degree())
         self.assertTrue(generate_standard_repn(m.obj.expr).is_linear())
+        self.assertTrue(is_affine(m.obj.expr))
 
         result = pyo.SolverFactory('gdpopt.gloa').solve(
             m, init_algorithm='no_init', iterlim=1, mip_solver='highs'
@@ -70,7 +72,9 @@ class TestGLOAAffineMutableParameterExpressions(unittest.TestCase):
         m.choose_x = Disjunction(expr=[[m.x == 1], [m.x == 10]])
         m.obj = pyo.Objective(expr=m.x, sense=pyo.maximize)
 
+        self.assertIsNone(m.limit.body.polynomial_degree())
         self.assertTrue(generate_standard_repn(m.limit.body).is_linear())
+        self.assertTrue(is_affine(m.limit.body))
 
         result = pyo.SolverFactory('gdpopt.gloa').solve(
             m, init_algorithm='no_init', iterlim=1, mip_solver='highs'
@@ -80,6 +84,21 @@ class TestGLOAAffineMutableParameterExpressions(unittest.TestCase):
             result.solver.termination_condition, TerminationCondition.maxIterations
         )
         self.assertAlmostEqual(result.problem.upper_bound, 1)
+
+    def test_continuous_affine_model_uses_mip_solver(self):
+        m = pyo.ConcreteModel()
+        m.x = pyo.Var(bounds=(0, 10))
+        self._add_mutable_crf(m)
+        m.limit = pyo.Constraint(expr=m.x / m.crf <= 9 / m.crf)
+        m.obj = pyo.Objective(expr=m.x / m.crf, sense=pyo.maximize)
+
+        result = pyo.SolverFactory('gdpopt.gloa').solve(
+            m, mip_solver='highs', nlp_solver='not_available'
+        )
+
+        self.assertAlmostEqual(result.problem.lower_bound, 9 / pyo.value(m.crf))
+        self.assertAlmostEqual(result.problem.upper_bound, 9 / pyo.value(m.crf))
+        self.assertAlmostEqual(pyo.value(m.x), 9)
 
     def test_gloa_does_not_generate_cuts_for_affine_constraint(self):
         m = pyo.ConcreteModel()
@@ -94,10 +113,42 @@ class TestGLOAAffineMutableParameterExpressions(unittest.TestCase):
             side_effect=AssertionError('affine constraint sent to MC++'),
         ):
             result = pyo.SolverFactory('gdpopt.gloa').solve(
-                m, init_algorithm='no_init', mip_solver='highs', nlp_solver='highs'
+                m,
+                init_algorithm='no_init',
+                mip_solver='highs',
+                nlp_solver='not_available',
             )
 
         self.assertEqual(
             result.solver.termination_condition, TerminationCondition.optimal
+        )
+        self.assertAlmostEqual(result.problem.upper_bound, 1)
+
+
+@unittest.skipUnless(
+    pyo.SolverFactory('glpk').available(exception_flag=False), 'GLPK is not available'
+)
+class TestGLOAAffineExprIf(unittest.TestCase):
+    def test_gloa_keeps_affine_expr_if_constraint(self):
+        m = pyo.ConcreteModel()
+        m.x = pyo.Var(bounds=(0, 10))
+        m.sw = pyo.Var(bounds=(0, 1), initialize=1)
+        m.sw.fix(1)
+        m.limit = pyo.Constraint(
+            expr=pyo.Expr_if(IF=m.sw >= 0.5, THEN=m.x, ELSE=2 * m.x) <= 1
+        )
+        m.choose_x = Disjunction(expr=[[m.x >= 0], [m.x == 10]])
+        m.obj = pyo.Objective(expr=m.x, sense=pyo.maximize)
+
+        self.assertEqual(m.limit.body.polynomial_degree(), 1)
+        self.assertFalse(generate_standard_repn(m.limit.body).is_linear())
+        self.assertTrue(is_affine(m.limit.body))
+
+        result = pyo.SolverFactory('gdpopt.gloa').solve(
+            m, init_algorithm='no_init', iterlim=1, mip_solver='glpk'
+        )
+
+        self.assertEqual(
+            result.solver.termination_condition, TerminationCondition.maxIterations
         )
         self.assertAlmostEqual(result.problem.upper_bound, 1)

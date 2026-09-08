@@ -28,6 +28,7 @@ from pyomo.contrib.gdpopt.cut_generation import add_no_good_cut
 from pyomo.contrib.gdpopt.oa_algorithm_utils import _OAAlgorithmMixIn
 from pyomo.contrib.gdpopt.solve_discrete_problem import solve_MILP_discrete_problem
 from pyomo.contrib.gdpopt.util import (
+    is_affine,
     time_code,
     _add_bigm_constraint_to_transformed_model,
 )
@@ -47,7 +48,6 @@ from pyomo.core.expr import differentiate
 from pyomo.core.expr.visitor import identify_variables
 from pyomo.gdp import Disjunct
 from pyomo.opt.base import SolverFactory
-from pyomo.repn import generate_standard_repn
 
 MAX_SYMBOLIC_DERIV_SIZE = 1000
 JacInfo = namedtuple('JacInfo', ['mode', 'vars', 'jac'])
@@ -215,7 +215,7 @@ class GDP_LOA_Solver(_GDPoptAlgorithm, _OAAlgorithmMixIn):
             subproblem_util_block.constraint_list,
         ):
             dual_value = nlp.dual.get(subprob_constr, None)
-            if dual_value is None or generate_standard_repn(constr.body).is_linear():
+            if dual_value is None or is_affine(constr.body):
                 continue
 
             # Determine if the user pre-specified that OA cuts should not be
