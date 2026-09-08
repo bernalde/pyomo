@@ -117,8 +117,19 @@ class TestGLOAAffineMutableParameterExpressions(unittest.TestCase):
         m.choose_selector = Disjunction(expr=[[m.selector == 0], [m.selector == 1]])
         m.obj = pyo.Objective(expr=m.x, sense=pyo.maximize)
 
+        def check_subproblem(solver, subproblem, util_block):
+            self.assertTrue(subproblem.limit.active)
+            self.assertFalse(subproblem.x.fixed)
+            self.assertIsNone(subproblem.limit.body.polynomial_degree())
+            self.assertTrue(is_affine(subproblem.limit.body))
+
         result = pyo.SolverFactory('gdpopt.gloa').solve(
-            m, init_algorithm='no_init', mip_solver='highs', nlp_solver='not_available'
+            m,
+            init_algorithm='no_init',
+            mip_solver='highs',
+            nlp_solver='not_available',
+            subproblem_presolve=False,
+            call_before_subproblem_solve=check_subproblem,
         )
 
         self.assertEqual(
