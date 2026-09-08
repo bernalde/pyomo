@@ -39,15 +39,14 @@ from pyomo.contrib.gdpopt.nlp_initialization import restore_vars_to_original_val
 from pyomo.contrib.gdpopt.solve_subproblem import detect_unfixed_discrete_vars
 from pyomo.contrib.gdpopt.util import (
     copy_var_list_values,
-    SuppressInfeasibleWarning,
     get_main_elapsed_time,
+    is_affine,
+    SuppressInfeasibleWarning,
 )
 from pyomo.contrib.satsolver.satsolver import satisfiable
 from pyomo.core import minimize, Suffix, Constraint, TransformationFactory
 from pyomo.opt import SolverFactory, SolverStatus
 from pyomo.opt import TerminationCondition as tc
-
-_linear_degrees = {1, 0}
 
 # Data tuple for each node that also functions as the sort key.
 # Therefore, ordering of the arguments below matters.
@@ -191,7 +190,7 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
                     for constr in disjunct.component_data_objects(
                         Constraint, active=True
                     )
-                    if constr.body.polynomial_degree() not in _linear_degrees
+                    if not is_affine(constr.body)
                 ]
                 for constraint in nonlinear_constraints_in_disjunct:
                     constraint.deactivate()

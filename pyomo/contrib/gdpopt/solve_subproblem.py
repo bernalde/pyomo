@@ -19,8 +19,9 @@ from pyomo.contrib.gdpopt.solve_discrete_problem import (
 )
 from pyomo.contrib.gdpopt.util import (
     SuppressInfeasibleWarning,
-    is_feasible,
     get_main_elapsed_time,
+    is_affine,
+    is_feasible,
 )
 from pyomo.core import Constraint, TransformationFactory, Objective, Block
 import pyomo.core.expr as EXPR
@@ -357,7 +358,7 @@ def call_appropriate_subproblem_solver(subprob_util_block, solver, config):
 
     # Is the subproblem linear?
     if not any(
-        constr.body.polynomial_degree() not in (1, 0)
+        not is_affine(constr.body)
         for constr in subprob.component_data_objects(Constraint, active=True)
     ):
         subprob_termination = solve_linear_subproblem(subprob, config, timing)

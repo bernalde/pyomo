@@ -18,7 +18,7 @@ from pyomo.common.collections import ComponentMap
 
 from pyomo.contrib.gdpopt.cut_generation import add_no_good_cut
 from pyomo.contrib.gdpopt.solve_discrete_problem import solve_MILP_discrete_problem
-from pyomo.contrib.gdpopt.util import _DoNothing
+from pyomo.contrib.gdpopt.util import _DoNothing, is_affine
 from pyomo.core import Block, Constraint, Objective, Var, maximize, value
 from pyomo.gdp import Disjunct
 from pyomo.opt import TerminationCondition as tc
@@ -289,7 +289,7 @@ def init_set_covering(
     # disjunct_list still needs to be covered by the initialization
     disjunct_needs_cover = list(
         any(
-            constr.body.polynomial_degree() not in (0, 1)
+            not is_affine(constr.body)
             for constr in disj.component_data_objects(
                 ctype=Constraint, active=True, descend_into=True
             )

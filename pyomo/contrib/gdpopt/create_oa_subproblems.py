@@ -21,10 +21,10 @@ from pyomo.common.modeling import unique_component_name
 from pyomo.contrib.gdpopt.discrete_problem_initialize import valid_init_strategies
 from pyomo.contrib.gdpopt.util import (
     get_main_elapsed_time,
+    is_affine,
     move_nonlinear_objective_to_constraints,
 )
 from pyomo.gdp.disjunct import Disjunct, Disjunction
-from pyomo.repn import generate_standard_repn
 from pyomo.util.vars_from_expressions import get_vars_from_components
 
 
@@ -76,7 +76,7 @@ def initialize_discrete_problem(util_block, subprob_util_block, config, solver):
     for c in discrete.component_data_objects(
         Constraint, active=True, descend_into=(Block, Disjunct)
     ):
-        if not generate_standard_repn(c.body).is_linear():
+        if not is_affine(c.body):
             c.deactivate()
 
     # Transform to a MILP
