@@ -13,6 +13,13 @@ from pyomo.common.errors import InfeasibleConstraintException, IntervalException
 
 logger = logging.getLogger(__name__)
 inf = float('inf')
+_native_numeric_types = {int, float}
+
+
+def _as_native_numeric(val):
+    if val.__class__ in _native_numeric_types:
+        return val
+    return float(val)
 
 
 class _bool_flag:
@@ -133,14 +140,26 @@ def if_(il, iu, tl, tu, fl, fu):
 
 
 def add(xl, xu, yl, yu):
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
+    yl = _as_native_numeric(yl)
+    yu = _as_native_numeric(yu)
     return xl + yl, xu + yu
 
 
 def sub(xl, xu, yl, yu):
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
+    yl = _as_native_numeric(yl)
+    yu = _as_native_numeric(yu)
     return xl - yu, xu - yl
 
 
 def mul(xl, xu, yl, yu):
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
+    yl = _as_native_numeric(yl)
+    yu = _as_native_numeric(yu)
     lb = inf
     ub = -inf
     for i in (xl * yl, xu * yu, xu * yl, xl * yu):
@@ -167,6 +186,8 @@ def inv(xl, xu, feasibility_tol):
     interval when xl is non-negative.
 
     """
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
     if xu - xl <= -feasibility_tol:
         raise InfeasibleConstraintException(
             f'lower bound is greater than upper bound in inv; xl: {xl}; xu: {xu}'
