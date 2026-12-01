@@ -248,6 +248,84 @@ class TestGDPoptLBBNodeSolverDispatch(unittest.TestCase):
                 self._assert_ipopt_output(output.getvalue())
                 self.assertAlmostEqual(value(m.x), 1.0, places=6)
 
+    def test_linear_mixed_integer_node_uses_mip_solver(self):
+        for method in ('_solve_rnGDP_subproblem', '_solve_local_rnGDP_subproblem'):
+            with self.subTest(method=method):
+                m = self._make_mixed_integer_model()
+                solver = self._make_lbb_solver(m)
+                config = self._make_config(solver, relaxed_nlp_solver='ipopt')
+                config.mip_solver = 'glpk'
+                config.mip_solver_args = dict(tee=True, options={'mipgap': 0.02})
+                config.minlp_solver = 'sentinel_minlp'
+                config.local_minlp_solver = 'sentinel_local_minlp'
+
+                with capture_output() as output:
+                    getattr(solver, method)(m, config)
+
+                self._assert_glpk_output(output.getvalue(), 0.02)
+                self.assertAlmostEqual(value(m.x), 0.5)
+                self.assertAlmostEqual(value(m.y), 0.0)
+
+    def test_linear_continuous_node_uses_mip_solver(self):
+        m = ConcreteModel()
+        m.x = Var(bounds=(1, 2))
+        m.obj = Objective(expr=m.x)
+
+        solver = self._make_lbb_solver(m)
+        config = self._make_config(solver, relaxed_nlp_solver='ipopt')
+        config.mip_solver = 'glpk'
+        config.mip_solver_args = dict(tee=True, options={'mipgap': 0.02})
+        config.minlp_solver = 'sentinel_minlp'
+
+        with capture_output() as output:
+            solver._solve_rnGDP_subproblem(m, config)
+
+        self._assert_glpk_output(output.getvalue(), 0.02)
+        self.assertAlmostEqual(value(m.x), 1.0)
+
+    def test_nonlinear_continuous_node_ignores_mip_solver(self):
+        m = ConcreteModel()
+        m.x = Var(bounds=(0, 2), initialize=1.5)
+        m.obj = Objective(expr=(m.x - 1) ** 2)
+
+        solver = self._make_lbb_solver(m)
+        config = self._make_config(solver, relaxed_nlp_solver='ipopt')
+        config.mip_solver = 'glpk'
+        config.mip_solver_args = dict(tee=True, options={'mipgap': 0.02})
+
+        with capture_output() as output:
+            solver._solve_rnGDP_subproblem(m, config)
+
+        self._assert_ipopt_output(output.getvalue())
+        self.assertAlmostEqual(value(m.x), 1.0, places=6)
+
+    def test_linear_gdp_solve_uses_mip_solver_not_minlp_solver(self):
+        m = ConcreteModel()
+        m.x = Var(bounds=(0, 10))
+        m.y = Var(bounds=(0, 10))
+        m.d1 = Disjunct()
+        m.d2 = Disjunct()
+        m.d1.c = Constraint(expr=m.x + m.y <= 2)
+        m.d2.c = Constraint(expr=m.x - m.y >= 1)
+        m.disj = Disjunction(expr=[m.d1, m.d2])
+        m.obj = Objective(expr=m.x + 2 * m.y, sense=maximize)
+
+        results = SolverFactory('gdpopt.lbb').solve(
+            m,
+            mip_solver='glpk',
+            minlp_solver='gams',
+            minlp_solver_args={'solver': 'dicopt'},
+            local_minlp_solver='gams',
+            local_minlp_solver_args={'solver': 'dicopt'},
+        )
+
+        self.assertEqual(
+            results.solver.termination_condition, TerminationCondition.optimal
+        )
+        self.assertAlmostEqual(value(m.x), 10.0, places=5)
+        self.assertAlmostEqual(value(m.y), 9.0, places=5)
+        self.assertAlmostEqual(value(m.obj), 28.0, places=5)
+
 
 @unittest.skipUnless(
     solver_available, "Required subsolver %s is not available" % (minlp_solver,)
@@ -554,6 +632,31 @@ class TestGDPoptLBBSubproblemErrors(unittest.TestCase):
             RuntimeError, "simulated solver infrastructure failure"
         ):
             solver._solve_local_rnGDP_subproblem(model, config)
+
+    def test_nonlinear_mixed_integer_node_ignores_mip_solver(self):
+        model = ConcreteModel()
+        model.x = Var(bounds=(0, 2))
+        model.y = Var(domain=Binary)
+        model.c = Constraint(expr=model.x**2 + model.y >= 0.5)
+        model.objective = Objective(expr=model.x + model.y, sense=minimize)
+
+        solver = GDP_LBB_Solver()
+        solver.pyomo_results = SolverResults()
+        solver.pyomo_results.problem.sense = minimize
+        solver.original_util_block = add_util_block(model)
+        add_algebraic_variable_list(solver.original_util_block)
+
+        config = solver.CONFIG()
+        config.mip_solver = 'glpk'
+        config.minlp_solver = self._failing_solver_name
+        config.minlp_solver_args = {}
+        config.integer_tolerance = 1e-5
+        config.time_limit = None
+
+        with self.assertRaisesRegex(
+            RuntimeError, "simulated solver infrastructure failure"
+        ):
+            solver._solve_rnGDP_subproblem(model, config)
 
 
 if __name__ == '__main__':

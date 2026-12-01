@@ -43,9 +43,10 @@ from pyomo.contrib.gdpopt.util import (
     get_main_elapsed_time,
 )
 from pyomo.contrib.satsolver.satsolver import satisfiable
-from pyomo.core import minimize, Suffix, Constraint, TransformationFactory
+from pyomo.core import minimize, Suffix, Constraint, Objective, TransformationFactory
 from pyomo.opt import SolverFactory, SolverStatus
 from pyomo.opt import TerminationCondition as tc
+from pyomo.repn import generate_standard_repn
 
 _linear_degrees = {1, 0}
 
@@ -79,7 +80,7 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
     """
 
     CONFIG = _GDPoptAlgorithm.CONFIG()
-    _add_mip_solver_configs(CONFIG)
+    _add_mip_solver_configs(CONFIG, default_solver=None)
     _add_nlp_solver_configs(CONFIG, default_solver='ipopt')
     CONFIG.declare(
         "relaxed_nlp_solver",
@@ -438,10 +439,30 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
         )
         return new_node_data
 
+    def _is_linear_subproblem(self, subproblem):
+        """Return True if all active objectives and constraints are linear."""
+        for obj in subproblem.component_data_objects(
+            Objective, active=True, descend_into=True
+        ):
+            if not generate_standard_repn(obj.expr, quadratic=False).is_linear():
+                return False
+        for constr in subproblem.component_data_objects(
+            Constraint, active=True, descend_into=True
+        ):
+            if not generate_standard_repn(constr.body, quadratic=False).is_linear():
+                return False
+        return True
+
     def _get_rnGDP_subproblem_solver(
         self, subproblem, config, discrete_solver, discrete_solver_args
     ):
-        """Choose the node solver based on the remaining discrete variables."""
+        """Choose the node solver based on linearity and remaining discrete variables."""
+        if config.mip_solver is not None and self._is_linear_subproblem(subproblem):
+            config.logger.debug(
+                "Transformed node subproblem is linear. "
+                "Solving with MIP solver %s." % config.mip_solver
+            )
+            return config.mip_solver, dict(config.mip_solver_args)
         unfixed_discrete_vars = detect_unfixed_discrete_vars(subproblem)
         if len(unfixed_discrete_vars) == 0:
             if config.relaxed_nlp_solver is not None:
