@@ -54,6 +54,18 @@ determine correct configuration, so if you are running ``black``
 indirectly (for example, using an IDE integration), please ensure you
 are not overriding the project-level configuration set in that file.
 
+Optionally, you can use `pre-commit <https://pre-commit.com/>`_ to run
+``black`` and ``typos`` automatically on staged files before each commit
+using the repository's ``.pre-commit-config.yaml``:
+
+::
+
+   pip install pre-commit
+   pre-commit install
+
+To run the configured hooks manually on all files without committing,
+use ``pre-commit run --all-files``.
+
 Online Pyomo documentation is generated using `Sphinx
 <https://www.sphinx-doc.org/en/master/>`_ with the ``napoleon``
 extension enabled. For API documentation we use one of these
