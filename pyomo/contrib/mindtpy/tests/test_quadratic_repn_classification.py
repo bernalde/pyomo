@@ -115,8 +115,9 @@ class TestMindtPyQuadraticRepnClassification(unittest.TestCase):
         self.assertFalse(algo.config.use_dual_bound)
 
     @unittest.skipUnless(
-        pyo.SolverFactory('glpk').available(exception_flag=False),
-        'GLPK solver is not available',
+        pyo.SolverFactory('glpk').available(exception_flag=False)
+        and pyo.SolverFactory('ipopt').available(exception_flag=False),
+        'GLPK and Ipopt solvers are required',
     )
     def test_continuous_mutable_param_affine_short_circuits_as_lp(self):
         m = pyo.ConcreteModel()
