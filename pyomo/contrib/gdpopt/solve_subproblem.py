@@ -24,8 +24,27 @@ from pyomo.contrib.gdpopt.util import (
 )
 from pyomo.core import Constraint, TransformationFactory, Objective, Block
 import pyomo.core.expr as EXPR
-from pyomo.opt import SolverFactory, SolverResults
+from pyomo.opt import SolverFactory, SolverResults, SolverStatus
 from pyomo.opt import TerminationCondition as tc
+
+
+def _subproblem_requires_feasibility_check(results, term_cond):
+    """Return True when a subproblem exit warrants an explicit feasibility check.
+
+    Covers non-optimal/limit statuses, AMPL/ASL warning exits (e.g., solver
+    codes 100..199 such as "Solved to Acceptable Level"), and square-problem
+    restoration exits such as IPOPT's "Found feasible point for square problem."
+    which Pyomo's .sol reader reports as optimal/ok even when primal residuals
+    exceed GDPopt's constraint_tolerance.
+    """
+    if term_cond in (tc.feasible, tc.maxIterations, tc.maxTimeLimit, tc.maxEvaluations):
+        return True
+    if getattr(results.solver, 'status', None) == SolverStatus.warning:
+        return True
+    msg = str(getattr(results.solver, 'message', '') or '').lower()
+    if 'feasible point for square problem' in msg:
+        return True
+    return False
 
 
 def configure_and_call_solver(model, solver, args, problem_type, timing, time_limit):
@@ -70,10 +89,41 @@ def process_nonlinear_problem_results(results, model, problem_type, config):
         term_cond == cond
         for cond in (tc.optimal, tc.locallyOptimal, tc.globallyOptimal)
     ):
+        if _subproblem_requires_feasibility_check(results, term_cond) and not (
+            is_feasible(model, config)
+        ):
+            logger.warning(
+                '%s subproblem solver returned %s (status=%s, message=%r), but '
+                'solution violates configured tolerances '
+                '(constraint_tolerance=%s, variable_tolerance=%s). '
+                'Ignoring infeasible solution.'
+                % (
+                    problem_type,
+                    term_cond,
+                    getattr(results.solver, 'status', None),
+                    getattr(results.solver, 'message', None),
+                    config.constraint_tolerance,
+                    config.variable_tolerance,
+                )
+            )
+            return tc.noSolution
         # Since we let people use local solvers and settle for the heuristic, we
         # just let all these by.
         return tc.optimal
     elif term_cond == tc.feasible:
+        if not is_feasible(model, config):
+            logger.warning(
+                '%s subproblem solver returned %s, but solution violates '
+                'configured tolerances (constraint_tolerance=%s, '
+                'variable_tolerance=%s). Ignoring infeasible solution.'
+                % (
+                    problem_type,
+                    term_cond,
+                    config.constraint_tolerance,
+                    config.variable_tolerance,
+                )
+            )
+            return tc.noSolution
         return tc.feasible
     elif term_cond == tc.infeasible:
         logger.debug('%s subproblem was infeasible.' % problem_type)
@@ -88,7 +138,7 @@ def process_nonlinear_problem_results(results, model, problem_type, config):
                 'Using potentially suboptimal feasible solution.'
             )
             return tc.feasible
-        return False
+        return tc.noSolution
     elif term_cond == tc.internalSolverError:
         # Possible that IPOPT had a restoration failure
         logger.debug(
