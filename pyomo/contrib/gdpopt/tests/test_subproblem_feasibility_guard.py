@@ -7,7 +7,7 @@
 # software.  This software is distributed under the BSD License.
 # ____________________________________________________________________________________
 
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
 
 from pyomo.common.collections import Bunch
 import pyomo.common.unittest as unittest
@@ -64,7 +64,46 @@ def _build_two_disjunct_gdp():
     return m
 
 
+class _DegradedSubproblemSolver:
+    """Stand-in NLP solver reproducing an infeasible square-problem exit on d2."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, t, v, tb):
+        pass
+
+    def available(self, exception_flag=True):
+        return True
+
+    def solve(self, model, **kwds):
+        if model.d1.active:
+            model.x.set_value(10.0)
+            model.y.set_value(0.0)
+            return _make_results(tc.optimal, msg='Optimal Solution Found')
+        # Simulate IPOPT exiting restoration on infeasible d2 with a
+        # spuriously lower objective (0.75 < 10.0; both constraints violated)
+        model.x.set_value(0.75)
+        model.y.set_value(0.75)
+        return _make_results(
+            tc.optimal, msg='Ipopt 3.14.16: Found feasible point for square problem.'
+        )
+
+
 class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
+    _degraded_solver_name = '_gdpopt_test_degraded_nlp_solver'
+
+    @classmethod
+    def setUpClass(cls):
+        SolverFactory.register(
+            cls._degraded_solver_name,
+            doc='Test solver returning an infeasible square-problem exit on d2',
+        )(_DegradedSubproblemSolver)
+
+    @classmethod
+    def tearDownClass(cls):
+        SolverFactory.unregister(cls._degraded_solver_name)
+
     def test_is_feasible_handles_uninitialized_vars(self):
         config = GDP_RIC_Solver.CONFIG()
 
@@ -170,26 +209,9 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
         self,
     ):
         m = _build_two_disjunct_gdp()
-
-        def fake_call_solver(model, solver, args, problem_type, timing, time_limit):
-            if model.d1.active:
-                model.x.set_value(10.0)
-                model.y.set_value(0.0)
-                return _make_results(tc.optimal, msg='Optimal Solution Found')
-            # Simulate IPOPT exiting restoration on infeasible d2 with a
-            # spuriously lower objective (0.75 < 10.0; both disks violated by 0.125)
-            model.x.set_value(0.75)
-            model.y.set_value(0.75)
-            return _make_results(
-                tc.optimal,
-                msg='Ipopt 3.14.16: Found feasible point for square problem.',
-            )
-
-        with patch(
-            'pyomo.contrib.gdpopt.solve_subproblem.configure_and_call_solver',
-            side_effect=fake_call_solver,
-        ):
-            res = SolverFactory('gdpopt.enumerate').solve(m, nlp_solver='ipopt')
+        res = SolverFactory('gdpopt.enumerate').solve(
+            m, nlp_solver=self._degraded_solver_name
+        )
 
         self.assertEqual(res.solver.termination_condition, tc.optimal)
         self.assertAlmostEqual(value(m.x), 10.0, places=6)
@@ -199,27 +221,9 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
     @unittest.skipUnless(glpk_available, 'GLPK not available')
     def test_ric_preserves_valid_incumbent_when_solver_reports_infeasible_optimal(self):
         m = _build_two_disjunct_gdp()
-
-        def fake_call_solver(model, solver, args, problem_type, timing, time_limit):
-            if model.d1.active:
-                model.x.set_value(10.0)
-                model.y.set_value(0.0)
-                return _make_results(tc.optimal, msg='Optimal Solution Found')
-            # Simulate IPOPT exiting restoration on infeasible d2 with lower objective 0.75
-            model.x.set_value(0.75)
-            model.y.set_value(0.75)
-            return _make_results(
-                tc.optimal,
-                msg='Ipopt 3.14.16: Found feasible point for square problem.',
-            )
-
-        with patch(
-            'pyomo.contrib.gdpopt.solve_subproblem.configure_and_call_solver',
-            side_effect=fake_call_solver,
-        ):
-            res = SolverFactory('gdpopt.ric').solve(
-                m, mip_solver='glpk', nlp_solver='ipopt'
-            )
+        res = SolverFactory('gdpopt.ric').solve(
+            m, mip_solver='glpk', nlp_solver=self._degraded_solver_name
+        )
 
         self.assertEqual(res.solver.termination_condition, tc.optimal)
         self.assertAlmostEqual(value(m.x), 10.0, places=6)
@@ -244,9 +248,9 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
         solver.UB = 10.0
         solver.pyomo_results = SolverResults()
         solver.pyomo_results.problem.sense = minimize
-        solver.original_util_block = MagicMock()
-        solver.original_util_block.name = '_gdpopt_util'
-        solver.update_incumbent = MagicMock()
+        solver.original_util_block = SimpleNamespace(name='_gdpopt_util')
+        incumbent_updates = []
+        solver.update_incumbent = incumbent_updates.append
 
         # Violates constraint by 3.5 >> constraint_tolerance=1e-6: must reject
         # for degraded optimal exits (warning / square problem), feasible, and
@@ -275,7 +279,7 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
             )
             self.assertFalse(improved)
             self.assertEqual(solver.UB, 10.0)
-            solver.update_incumbent.assert_not_called()
+            self.assertEqual(len(incumbent_updates), 0)
 
         # Feasible point (x=5.0 < UB=10.0) should be accepted
         sub.x.set_value(5.0)
@@ -285,7 +289,7 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
         )
         self.assertTrue(improved)
         self.assertAlmostEqual(solver.UB, 5.0)
-        solver.update_incumbent.assert_called_once()
+        self.assertEqual(len(incumbent_updates), 1)
 
 
 if __name__ == '__main__':
