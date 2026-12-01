@@ -8,6 +8,7 @@
 # ____________________________________________________________________________________
 
 import math
+import warnings
 import pyomo.common.unittest as unittest
 from pyomo.common.dependencies import numpy as np, numpy_available
 from pyomo.common.errors import InfeasibleConstraintException
@@ -410,6 +411,48 @@ class IntervalTestBase:
         self.assertEqual(lb, -interval.inf)
         self.assertEqual(ub, interval.inf)
 
+    @unittest.skipUnless(numpy_available, 'Numpy is not available.')
+    def test_numpy_scalar_bounds_no_runtime_warning(self):
+        with warnings.catch_warnings(record=True) as records:
+            warnings.simplefilter('always', RuntimeWarning)
+            for dtype in (np.float64, np.float32, np.int64):
+                lb, ub = self.mul(dtype(0), dtype(1), -interval.inf, interval.inf)
+                self.assertEqual(lb, -interval.inf)
+                self.assertEqual(ub, interval.inf)
+
+                lb, ub = self.div(dtype(0), dtype(0), dtype(0), dtype(1), 1e-8)
+                self.assertEqual(lb, -interval.inf)
+                self.assertEqual(ub, interval.inf)
+
+            lb, ub = self.mul(
+                np.float64(1e200),
+                np.float64(1e200),
+                np.float64(1e200),
+                np.float64(1e200),
+            )
+            self.assertEqual(lb, interval.inf)
+            self.assertEqual(ub, interval.inf)
+
+            lb, ub = self.add(
+                np.float64(1e308),
+                np.float64(1e308),
+                np.float64(1e308),
+                np.float64(1e308),
+            )
+            self.assertEqual(lb, interval.inf)
+            self.assertEqual(ub, interval.inf)
+
+            lb, ub = self.sub(
+                np.float64(1e308),
+                np.float64(1e308),
+                np.float64(-1e308),
+                np.float64(-1e308),
+            )
+            self.assertEqual(lb, interval.inf)
+            self.assertEqual(ub, interval.inf)
+
+        self.assertEqual(records, [])
+
 
 class TestInterval(IntervalTestBase, unittest.TestCase):
     def setUp(self):
@@ -431,3 +474,27 @@ class TestInterval(IntervalTestBase, unittest.TestCase):
         self.atan = interval.atan
         self._inverse_power1 = interval._inverse_power1
         self._inverse_power2 = interval._inverse_power2
+
+    @unittest.skipUnless(numpy_available, 'Numpy is not available.')
+    def test_numpy_inf_cancellation_no_runtime_warning(self):
+        with warnings.catch_warnings(record=True) as records:
+            warnings.simplefilter('always', RuntimeWarning)
+            lb, ub = self.add(
+                np.float64(interval.inf),
+                np.float64(interval.inf),
+                np.float64(-interval.inf),
+                np.float64(-interval.inf),
+            )
+            self.assertTrue(math.isnan(lb))
+            self.assertTrue(math.isnan(ub))
+
+            lb, ub = self.sub(
+                np.float64(interval.inf),
+                np.float64(interval.inf),
+                np.float64(interval.inf),
+                np.float64(interval.inf),
+            )
+            self.assertTrue(math.isnan(lb))
+            self.assertTrue(math.isnan(ub))
+
+        self.assertEqual(records, [])
