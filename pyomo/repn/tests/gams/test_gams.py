@@ -470,6 +470,72 @@ class Test(unittest.TestCase):
             test, ('power((3.5 + (-4)), 2) + power((z + (-1)), 2) + (-0.55)', False)
         )
 
+    def test_warmstart_objective_level(self):
+        m = ConcreteModel()
+        m.x = Var(bounds=(0, 10), initialize=3.0)
+        m.c = Constraint(expr=m.x >= 2)
+        m.obj = Objective(expr=(m.x - 2) ** 2 + 1)
+
+        outs = StringIO()
+        m.write(outs, format="gams", io_options=dict(symbolic_solver_labels=True))
+        gms = outs.getvalue()
+        self.assertIn("x.l = 3;\n", gms)
+        self.assertIn("GAMS_OBJECTIVE.l = 2;\n", gms)
+
+    def test_warmstart_objective_level_disabled(self):
+        m = ConcreteModel()
+        m.x = Var(bounds=(0, 10), initialize=3.0)
+        m.c = Constraint(expr=m.x >= 2)
+        m.obj = Objective(expr=(m.x - 2) ** 2 + 1)
+
+        outs = StringIO()
+        m.write(
+            outs,
+            format="gams",
+            io_options=dict(symbolic_solver_labels=True, warmstart=False),
+        )
+        gms = outs.getvalue()
+        self.assertNotIn("x.l =", gms)
+        self.assertNotIn("GAMS_OBJECTIVE.l =", gms)
+
+    def test_warmstart_objective_level_uninitialized_or_invalid(self):
+        # Uninitialized variable in objective -> omit GAMS_OBJECTIVE.l
+        m = ConcreteModel()
+        m.x = Var(bounds=(0, 10), initialize=3.0)
+        m.y = Var(bounds=(0, 10))
+        m.c = Constraint(expr=m.x + m.y >= 2)
+        m.obj = Objective(expr=m.x + m.y)
+
+        outs = StringIO()
+        m.write(outs, format="gams", io_options=dict(symbolic_solver_labels=True))
+        gms = outs.getvalue()
+        self.assertIn("x.l = 3;\n", gms)
+        self.assertNotIn("GAMS_OBJECTIVE.l =", gms)
+
+        # Singular objective evaluation at initial point -> omit GAMS_OBJECTIVE.l
+        m2 = ConcreteModel()
+        m2.x = Var(bounds=(0, 10), initialize=0.0)
+        m2.c = Constraint(expr=m2.x >= 1)
+        m2.obj = Objective(expr=1 / m2.x)
+
+        outs2 = StringIO()
+        m2.write(outs2, format="gams", io_options=dict(symbolic_solver_labels=True))
+        gms2 = outs2.getvalue()
+        self.assertIn("x.l = 0;\n", gms2)
+        self.assertNotIn("GAMS_OBJECTIVE.l =", gms2)
+
+        # Non-finite / domain-error objective evaluation -> omit GAMS_OBJECTIVE.l
+        m3 = ConcreteModel()
+        m3.x = Var(bounds=(-10, 10), initialize=-1.0)
+        m3.c = Constraint(expr=m3.x >= 1)
+        m3.obj = Objective(expr=log(m3.x))
+
+        outs3 = StringIO()
+        m3.write(outs3, format="gams", io_options=dict(symbolic_solver_labels=True))
+        gms3 = outs3.getvalue()
+        self.assertIn("x.l = -1;\n", gms3)
+        self.assertNotIn("GAMS_OBJECTIVE.l =", gms3)
+
 
 class TestGams_writer(unittest.TestCase):
     def _cleanup(self, fname):

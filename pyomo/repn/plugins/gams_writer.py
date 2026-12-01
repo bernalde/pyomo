@@ -12,6 +12,7 @@
 #
 
 from io import StringIO
+import math
 
 from pyomo.common.gc_manager import PauseGC
 import pyomo.core.expr as EXPR
@@ -757,6 +758,15 @@ class ProblemWriter_gams(AbstractProblemWriter):
                 raise KeyError('Category %s not supported' % category)
             if warmstart and var.value is not None:
                 output_file.write("%s.l = %s;\n" % (var_name, ftoa(var.value, False)))
+
+        if warmstart:
+            try:
+                obj_val = value(obj.expr, exception=False)
+                obj_val_finite = obj_val is not None and math.isfinite(obj_val)
+            except (ArithmeticError, ValueError, TypeError):
+                obj_val_finite = False
+            if obj_val_finite:
+                output_file.write("GAMS_OBJECTIVE.l = %s;\n" % ftoa(obj_val, False))
 
         if warn_int_bounds:
             logger.warning(
