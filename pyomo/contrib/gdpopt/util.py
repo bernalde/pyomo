@@ -406,37 +406,47 @@ def is_feasible(model, config):
     for constr in model.component_data_objects(
         ctype=Constraint, active=True, descend_into=True
     ):
+        body_val = value(constr.body, exception=False)
+        if body_val is None:
+            config.logger.info(
+                '%s: body has no value (uninitialized variable)' % (constr.name,)
+            )
+            return False
         # Check constraint lower bound
         if constr.lower is not None and (
-            value(constr.lower) - value(constr.body) >= config.constraint_tolerance
+            value(constr.lower) - body_val > config.constraint_tolerance
         ):
             config.logger.info(
-                '%s: body %s < LB %s'
-                % (constr.name, value(constr.body), value(constr.lower))
+                '%s: body %s < LB %s' % (constr.name, body_val, value(constr.lower))
             )
             return False
         # check constraint upper bound
         if constr.upper is not None and (
-            value(constr.body) - value(constr.upper) >= config.constraint_tolerance
+            body_val - value(constr.upper) > config.constraint_tolerance
         ):
             config.logger.info(
-                '%s: body %s > UB %s'
-                % (constr.name, value(constr.body), value(constr.upper))
+                '%s: body %s > UB %s' % (constr.name, body_val, value(constr.upper))
             )
             return False
     for var in model.component_data_objects(ctype=Var, descend_into=True):
-        # Check variable lower bound
-        if var.has_lb() and value(var.lb) - value(var) >= config.variable_tolerance:
-            config.logger.info(
-                '%s: value %s < LB %s' % (var.name, value(var), value(var.lb))
-            )
-            return False
+        var_val = value(var, exception=False)
+        if var_val is None:
+            continue
+        # Check variable lower bound (scaled for large bounds to accommodate
+        # interior-point bound relaxation such as IPOPT's bound_relax_factor)
+        if var.has_lb():
+            lb_val = value(var.lb)
+            lb_tol = config.variable_tolerance * max(1.0, abs(lb_val))
+            if lb_val - var_val > lb_tol:
+                config.logger.info('%s: value %s < LB %s' % (var.name, var_val, lb_val))
+                return False
         # Check variable upper bound
-        if var.has_ub() and value(var) - value(var.ub) >= config.variable_tolerance:
-            config.logger.info(
-                '%s: value %s > UB %s' % (var.name, value(var), value(var.ub))
-            )
-            return False
+        if var.has_ub():
+            ub_val = value(var.ub)
+            ub_tol = config.variable_tolerance * max(1.0, abs(ub_val))
+            if var_val - ub_val > ub_tol:
+                config.logger.info('%s: value %s > UB %s' % (var.name, var_val, ub_val))
+                return False
     config.logger.info('Model is feasible.')
     return True
 
