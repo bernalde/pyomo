@@ -10,6 +10,7 @@
 from collections import namedtuple
 import enum
 import itertools as it
+import math
 import traceback
 from pyomo.common.config import document_kwargs_from_configdict
 from pyomo.common.errors import InfeasibleConstraintException
@@ -217,6 +218,16 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         """
         return self.reached_iteration_limit(config) or self.reached_time_limit(config)
 
+    def _prepare_subproblem_solver_args(self, config):
+        """Return a fresh copy of subproblem solver kwargs with time limit."""
+        minlp_args = dict(config.minlp_solver_args)
+        if config.time_limit and config.minlp_solver == 'gams':
+            elapsed = get_main_elapsed_time(self.timing)
+            remaining = max(config.time_limit - elapsed, 1)
+            minlp_args['add_options'] = list(minlp_args.get('add_options', []))
+            minlp_args['add_options'].append('option reslim=%s;' % remaining)
+        return minlp_args
+
     def _solve_GDP_subproblem(self, external_var_value, search_type, config):
         """
         Solve the GDP subproblem with disjunctions fixed according to the external variable values.
@@ -261,13 +272,20 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
                 ).apply_to(subproblem, tmp=False, ignore_infeasible=False)
             except InfeasibleConstraintException:
                 return False, None
-            minlp_args = dict(config.minlp_solver_args)
-            if config.time_limit and config.minlp_solver == 'gams':
-                elapsed = get_main_elapsed_time(self.timing)
-                remaining = max(config.time_limit - elapsed, 1)
-                minlp_args['add_options'] = minlp_args.get('add_options', [])
-                minlp_args['add_options'].append('option reslim=%s;' % remaining)
-            result = SolverFactory(config.minlp_solver).solve(subproblem, **minlp_args)
+            minlp_args = self._prepare_subproblem_solver_args(config)
+            try:
+                result = SolverFactory(config.minlp_solver).solve(
+                    subproblem, **minlp_args
+                )
+            except ValueError as err:
+                if 'Cannot load a SolverResults object with bad status: error' in str(
+                    err
+                ):
+                    config.logger.debug(
+                        'LDSDA subproblem solver exited with bad status: %s' % err
+                    )
+                    return False, None
+                raise
             primal_improved = self._handle_subproblem_result(
                 result, subproblem, external_var_value, config, search_type
             )
@@ -485,6 +503,10 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
 
         # Loop through all possible directions (neighbors)
         for direction in self.directions:
+            if getattr(
+                getattr(self, 'timing', None), 'main_timer_start_time', None
+            ) is not None and self.reached_time_limit(config):
+                break
             # Generate a neighbor point by applying the direction to the current point
             neighbor = tuple(map(sum, zip(self.current_point, direction)))
 
@@ -540,6 +562,10 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         """
         primal_improved = True
         while primal_improved:
+            if getattr(
+                getattr(self, 'timing', None), 'main_timer_start_time', None
+            ) is not None and self.reached_time_limit(config):
+                break
             next_point = tuple(map(sum, zip(self.current_point, self.best_direction)))
             if self._check_valid_neighbor(next_point):
                 # Unpack the tuple and use only the first boolean value
@@ -597,6 +623,14 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
                 if self.objective_sense == minimize
                 else subproblem_result.problem.lower_bound
             )
+            if primal_bound is None or not math.isfinite(primal_bound):
+                obj = next(
+                    subproblem.component_data_objects(Objective, active=True), None
+                )
+                if obj is not None:
+                    obj_val = value(obj, exception=False)
+                    if obj_val is not None and math.isfinite(obj_val):
+                        primal_bound = float(obj_val)
             primal_improved = self._update_bounds_after_solve(
                 search_type,
                 primal=primal_bound,
