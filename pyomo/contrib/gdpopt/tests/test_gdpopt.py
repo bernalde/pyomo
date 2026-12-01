@@ -1998,6 +1998,14 @@ class TestConfigOptions(unittest.TestCase):
         self.assertIn('using LBB algorithm', buf.getvalue())
         self.assertAlmostEqual(value(m.obj), -0.25)
 
+    def test_gdpopt_docstring_lists_implemented_algorithms(self):
+        doc = SolverFactory('gdpopt').__class__.__doc__
+        for alg in ('LOA', 'GLOA', 'LBB', 'RIC', 'enumerate', 'LD-SDA'):
+            self.assertIn(alg, doc)
+        self.assertNotIn('[pending]', doc)
+        self.assertNotIn('Partial surrogate cuts', doc)
+        self.assertNotIn('Generalized Bender', doc)
+
 
 if __name__ == '__main__':
     unittest.main()
