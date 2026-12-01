@@ -24,7 +24,11 @@ from pyomo.core import (
     TransformationFactory,
     value,
 )
+from pyomo.core.base.enums import SortComponents
 from pyomo.repn import generate_standard_repn
+from pyomo.repn.linear import LinearRepnVisitor
+from pyomo.repn.quadratic import QuadraticRepnVisitor
+from pyomo.repn.util import OrderedVarRecorder
 from pyomo.contrib.mcpp.pyomo_mcpp import mcpp_available, McCormick
 from pyomo.contrib.fbbt.fbbt import compute_bounds_on_expr
 import pyomo.core.expr as EXPR
@@ -37,6 +41,57 @@ import math
 
 pyomo_nlp = attempt_import('pyomo.contrib.pynumero.interfaces.pyomo_nlp')[0]
 numpy = attempt_import('numpy')[0]
+
+
+def create_quadratic_repn_visitor():
+    """Create paired linear and quadratic repn visitors for degree checks."""
+    return (
+        LinearRepnVisitor(
+            subexpression_cache={},
+            var_recorder=OrderedVarRecorder({}, {}, SortComponents.unsorted),
+        ),
+        QuadraticRepnVisitor(
+            subexpression_cache={},
+            var_recorder=OrderedVarRecorder({}, {}, SortComponents.unsorted),
+        ),
+    )
+
+
+def get_expression_degree(expr, visitor=None):
+    """Classify an expression's structural degree using repn visitors.
+
+    Uses ``LinearRepnVisitor`` first so degree 0/1 classification matches
+    what linear writers (such as the LP writer) accept natively, and falls
+    back to ``QuadraticRepnVisitor`` to distinguish quadratic (degree 2)
+    from higher-degree or general nonlinear (``None``) expressions.
+
+    Parameters
+    ----------
+    expr : Pyomo expression or numeric constant
+        Expression to classify.
+    visitor : tuple of (LinearRepnVisitor, QuadraticRepnVisitor), optional
+        Shared visitor pair to reuse across multiple expressions.
+
+    Returns
+    -------
+    int or None
+        0 for constant expressions, 1 for linear/affine expressions writable
+        by linear writers, 2 for quadratic expressions (including quadratics
+        whose degree-2 terms cancel algebraically and therefore require a
+        quadratic visitor), and None for higher-degree or general nonlinear
+        expressions.
+    """
+    if visitor is None:
+        linear_visitor, quad_visitor = create_quadratic_repn_visitor()
+    else:
+        linear_visitor, quad_visitor = visitor
+    linear_repn = linear_visitor.walk_expression(expr)
+    if linear_repn.nonlinear is None:
+        return 1 if linear_repn.linear else 0
+    quad_repn = quad_visitor.walk_expression(expr)
+    if quad_repn.nonlinear is None:
+        return 2
+    return None
 
 
 def calc_jacobians(constraint_list, differentiate_mode):

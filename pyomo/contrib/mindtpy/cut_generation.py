@@ -14,6 +14,10 @@ from pyomo.core import minimize, value
 import pyomo.core.expr as EXPR
 from pyomo.contrib.gdpopt.util import time_code
 from pyomo.contrib.mcpp.pyomo_mcpp import McCormick as mc, MCPP_Error
+from pyomo.contrib.mindtpy.util import (
+    create_quadratic_repn_visitor,
+    get_expression_degree,
+)
 
 
 def add_oa_cuts(
@@ -61,9 +65,19 @@ def add_oa_cuts(
         Whether to linearize the violated nonlinear constraints, by default True.
     """
     with time_code(timing, 'OA cut generation'):
+        constraint_degrees = getattr(
+            target_model.MindtPy_utils, 'constraint_degrees', None
+        )
+        repn_visitor = None
         for index, constr in enumerate(target_model.MindtPy_utils.constraint_list):
             # TODO: here the index is correlated to the duals, try if this can be fixed when temp duals are removed.
-            if constr.body.polynomial_degree() in mip_constraint_polynomial_degree:
+            if constraint_degrees is not None and constr in constraint_degrees:
+                degree = constraint_degrees[constr]
+            else:
+                if repn_visitor is None:
+                    repn_visitor = create_quadratic_repn_visitor()
+                degree = get_expression_degree(constr.body, repn_visitor)
+            if degree in mip_constraint_polynomial_degree:
                 continue
 
             constr_vars = list(EXPR.identify_variables(constr.body))
