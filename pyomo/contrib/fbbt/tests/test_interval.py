@@ -434,22 +434,22 @@ class IntervalTestBase:
             self.assertEqual(ub, interval.inf)
 
             lb, ub = self.add(
-                np.float64(interval.inf),
-                np.float64(interval.inf),
-                np.float64(-interval.inf),
-                np.float64(-interval.inf),
+                np.float64(1e308),
+                np.float64(1e308),
+                np.float64(1e308),
+                np.float64(1e308),
             )
-            self.assertTrue(math.isnan(lb))
-            self.assertTrue(math.isnan(ub))
+            self.assertEqual(lb, interval.inf)
+            self.assertEqual(ub, interval.inf)
 
             lb, ub = self.sub(
-                np.float64(interval.inf),
-                np.float64(interval.inf),
-                np.float64(interval.inf),
-                np.float64(interval.inf),
+                np.float64(1e308),
+                np.float64(1e308),
+                np.float64(-1e308),
+                np.float64(-1e308),
             )
-            self.assertTrue(math.isnan(lb))
-            self.assertTrue(math.isnan(ub))
+            self.assertEqual(lb, interval.inf)
+            self.assertEqual(ub, interval.inf)
 
         self.assertEqual(records, [])
 
@@ -474,3 +474,27 @@ class TestInterval(IntervalTestBase, unittest.TestCase):
         self.atan = interval.atan
         self._inverse_power1 = interval._inverse_power1
         self._inverse_power2 = interval._inverse_power2
+
+    @unittest.skipUnless(numpy_available, 'Numpy is not available.')
+    def test_numpy_inf_cancellation_no_runtime_warning(self):
+        with warnings.catch_warnings(record=True) as records:
+            warnings.simplefilter('always', RuntimeWarning)
+            lb, ub = self.add(
+                np.float64(interval.inf),
+                np.float64(interval.inf),
+                np.float64(-interval.inf),
+                np.float64(-interval.inf),
+            )
+            self.assertTrue(math.isnan(lb))
+            self.assertTrue(math.isnan(ub))
+
+            lb, ub = self.sub(
+                np.float64(interval.inf),
+                np.float64(interval.inf),
+                np.float64(interval.inf),
+                np.float64(interval.inf),
+            )
+            self.assertTrue(math.isnan(lb))
+            self.assertTrue(math.isnan(ub))
+
+        self.assertEqual(records, [])
