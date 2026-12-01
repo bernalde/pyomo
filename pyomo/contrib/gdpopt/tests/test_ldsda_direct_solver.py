@@ -7,11 +7,12 @@
 # software.  This software is distributed under the BSD License.
 # ____________________________________________________________________________________
 
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
 
 from pyomo.common.collections import Bunch
 import pyomo.common.unittest as unittest
 from pyomo.contrib.gdpopt.ldsda import GDP_LDSDA_Solver, SearchPhase
+from pyomo.contrib.gdpopt.util import time_code
 from pyomo.environ import (
     ConcreteModel,
     Constraint,
@@ -44,7 +45,42 @@ def _build_three_disjunct_nonlinear_gdp(sense=minimize):
     return m
 
 
+class _BadStatusOnD1Solver:
+    """Stand-in solver mimicking legacy IPOPT bad-status load failure on d1."""
+
+    def available(self, exception_flag=True):
+        return True
+
+    def solve(self, subproblem, **kwargs):
+        if value(subproblem.d1.binary_indicator_var) > 0.5:
+            raise ValueError(
+                'Cannot load a SolverResults object with bad status: error'
+            )
+        res = SolverResults()
+        res.solver.status = SolverStatus.ok
+        res.solver.termination_condition = tc.optimal
+        # Leave problem.upper_bound unset like legacy direct IPOPT
+        if value(subproblem.d2.binary_indicator_var) > 0.5:
+            subproblem.x.set_value(4.0)
+        else:
+            subproblem.x.set_value(1.0)
+        return res
+
+
 class TestLDSDADirectSolverCompat(unittest.TestCase):
+    _bad_status_solver_name = '_gdpopt_test_ldsda_bad_status_solver'
+
+    @classmethod
+    def setUpClass(cls):
+        SolverFactory.register(
+            cls._bad_status_solver_name,
+            doc='Test solver raising bad-status ValueError on d1',
+        )(_BadStatusOnD1Solver)
+
+    @classmethod
+    def tearDownClass(cls):
+        SolverFactory.unregister(cls._bad_status_solver_name)
+
     @unittest.skipUnless(ipopt_available, 'Ipopt not available')
     def test_ldsda_direct_ipopt_solves_minimize_and_maximize(self):
         # Direct legacy IPOPT loads primal values without populating
@@ -75,39 +111,13 @@ class TestLDSDADirectSolverCompat(unittest.TestCase):
 
     def test_ldsda_survives_bad_status_load_error_on_infeasible_neighbor(self):
         m = _build_three_disjunct_nonlinear_gdp(sense=minimize)
-
-        class _FakeIpopt:
-            def available(self, exception_flag=True):
-                return True
-
-            def solve(self, subproblem, **kwargs):
-                # Neighbor 1 (d1 active): simulate IPOPT restoration failure
-                # raising bad-status load ValueError with default load_solutions=True
-                if value(subproblem.d1.binary_indicator_var) > 0.5:
-                    raise ValueError(
-                        'Cannot load a SolverResults object with bad status: error'
-                    )
-                res = SolverResults()
-                res.solver.status = SolverStatus.ok
-                res.solver.termination_condition = tc.optimal
-                # Leave problem.upper_bound unset like legacy direct IPOPT
-                if value(subproblem.d2.binary_indicator_var) > 0.5:
-                    subproblem.x.set_value(4.0)
-                else:
-                    subproblem.x.set_value(1.0)
-                return res
-
-        fake_solver = _FakeIpopt()
-        with patch(
-            'pyomo.contrib.gdpopt.ldsda.SolverFactory', return_value=fake_solver
-        ):
-            SolverFactory('gdpopt.ldsda').solve(
-                m,
-                minlp_solver='ipopt',
-                starting_point=[2],
-                disjunction_list=[m.disj],
-                direction_norm='L2',
-            )
+        SolverFactory('gdpopt.ldsda').solve(
+            m,
+            minlp_solver=self._bad_status_solver_name,
+            starting_point=[2],
+            disjunction_list=[m.disj],
+            direction_norm='L2',
+        )
 
         self.assertAlmostEqual(value(m.x), 1.0, places=6)
         self.assertAlmostEqual(value(m.d3.indicator_var), 1.0)
@@ -129,9 +139,9 @@ class TestLDSDADirectSolverCompat(unittest.TestCase):
             solver.UB = float('inf')
             solver.pyomo_results = SolverResults()
             solver.pyomo_results.problem.sense = sense
-            solver.original_util_block = MagicMock()
-            solver.original_util_block.name = '_gdpopt_util'
-            solver.update_incumbent = MagicMock()
+            solver.original_util_block = SimpleNamespace(name='_gdpopt_util')
+            incumbent_updates = []
+            solver.update_incumbent = incumbent_updates.append
 
             res = SolverResults()
             res.solver.status = SolverStatus.ok
@@ -142,7 +152,7 @@ class TestLDSDADirectSolverCompat(unittest.TestCase):
             )
             self.assertTrue(improved)
             self.assertAlmostEqual(solver.primal_bound(), expected)
-            solver.update_incumbent.assert_called_once()
+            self.assertEqual(len(incumbent_updates), 1)
 
     def test_neighbor_and_line_search_stop_when_time_limit_reached(self):
         solver = GDP_LDSDA_Solver()
@@ -152,50 +162,48 @@ class TestLDSDADirectSolverCompat(unittest.TestCase):
         solver.current_point = (0, 0)
         solver.directions = [(1, 0), (0, 1), (-1, 0)]
         solver.best_direction = (1, 0)
-        solver._check_valid_neighbor = MagicMock(return_value=True)
-        solver._solve_GDP_subproblem = MagicMock(return_value=(True, 1.0))
+
+        solve_calls = []
+
+        def _always_valid(pt):
+            return True
+
+        def _record_solve(pt, cfg, search_type=SearchPhase.NEIGHBOR):
+            solve_calls.append((pt, search_type))
+            return True, 1.0
+
+        solver._check_valid_neighbor = _always_valid
+        solver._solve_GDP_subproblem = _record_solve
 
         # Trigger time limit immediately before the second neighbor
-        solver.reached_time_limit = MagicMock(side_effect=[False, True])
+        limit_checks = iter([False, True])
+        solver.reached_time_limit = lambda cfg: next(limit_checks)
         solver.neighbor_search(config)
-        self.assertEqual(solver._solve_GDP_subproblem.call_count, 1)
+        self.assertEqual(len(solve_calls), 1)
 
         # Trigger time limit immediately during line search
-        solver._solve_GDP_subproblem.reset_mock()
-        solver.reached_time_limit = MagicMock(side_effect=[True])
+        solve_calls.clear()
+        solver.reached_time_limit = lambda cfg: True
         solver.line_search(config)
-        self.assertEqual(solver._solve_GDP_subproblem.call_count, 0)
+        self.assertEqual(len(solve_calls), 0)
 
     def test_gams_add_options_not_mutated_in_place(self):
-        m = _build_three_disjunct_nonlinear_gdp(sense=minimize)
+        solver = GDP_LDSDA_Solver()
+        config = solver.CONFIG()
+        config.time_limit = 60
+        config.minlp_solver = 'gams'
         user_add_options = ['option optcr=0;']
-        seen_add_options = []
+        config.minlp_solver_args = {'add_options': user_add_options}
 
-        class _FakeGams:
-            def solve(self, subproblem, **kwargs):
-                seen_add_options.append(list(kwargs.get('add_options', [])))
-                subproblem.x.set_value(9.0)
-                res = SolverResults()
-                res.solver.status = SolverStatus.ok
-                res.solver.termination_condition = tc.optimal
-                res.problem.upper_bound = 9.0
-                return res
+        with time_code(solver.timing, 'total', is_main_timer=True):
+            for _ in range(2):
+                solver_args = solver._prepare_subproblem_solver_args(config)
+                self.assertEqual(len(solver_args['add_options']), 2)
+                self.assertEqual(solver_args['add_options'][0], 'option optcr=0;')
+                self.assertRegex(solver_args['add_options'][1], r'^option reslim=.+;$')
 
-        with patch(
-            'pyomo.contrib.gdpopt.ldsda.SolverFactory', return_value=_FakeGams()
-        ):
-            SolverFactory('gdpopt.ldsda').solve(
-                m,
-                minlp_solver='gams',
-                minlp_solver_args={'add_options': user_add_options},
-                starting_point=[1],
-                disjunction_list=[m.disj],
-                time_limit=60,
-                iterlim=0,
-            )
         self.assertEqual(user_add_options, ['option optcr=0;'])
-        self.assertEqual(len(seen_add_options), 1)
-        self.assertEqual(len(seen_add_options[0]), 2)
+        self.assertEqual(config.minlp_solver_args['add_options'], ['option optcr=0;'])
 
 
 if __name__ == '__main__':
