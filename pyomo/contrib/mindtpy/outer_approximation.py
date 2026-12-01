@@ -171,8 +171,7 @@ class MindtPy_OA_Solver(_MindtPyAlgorithm):
         # The epigraph constraint is very "flat" for branching rules.
         # If ROA/RLP-NLP is activated and the original objective function is linear, we will use the original objective for the main mip.
         if (
-            MindtPy.objective_list[0].expr.polynomial_degree()
-            in self.mip_objective_polynomial_degree
+            MindtPy.objective_polynomial_degree in self.mip_objective_polynomial_degree
             and config.add_regularization is not None
         ):
             MindtPy.objective_list[0].activate()
