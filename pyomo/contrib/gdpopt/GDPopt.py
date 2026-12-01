@@ -78,16 +78,20 @@ class GDPoptSolver:
     These approaches include:
 
     - Logic-based outer approximation (LOA)
+    - Global logic-based outer approximation (GLOA)
     - Logic-based branch-and-bound (LBB)
-    - Partial surrogate cuts [pending]
-    - Generalized Bender decomposition [pending]
+    - Relaxation with integer cuts (RIC)
+    - Enumeration of discrete solutions (enumerate)
+    - Logic-based discrete-steepest descent algorithm (LD-SDA)
 
     This solver implementation was developed by Carnegie Mellon University in
     the research group of Ignacio Grossmann.
 
-    For nonconvex problems, LOA may not report rigorous lower/upper bounds.
+    For nonconvex problems, LOA and LD-SDA may not report rigorous lower/upper
+    bounds.
 
-    Questions: Please make a post at StackOverflow and/or contact Qi Chen
+    Questions: Please ask on StackOverflow using the ``pyomo`` tag, open an
+    issue at <https://github.com/Pyomo/pyomo/issues>, and/or contact Qi Chen
     <https://github.com/qtothec> or David Bernal <https://github.com/bernalde>.
 
     Several key GDPopt components were prototyped by BS and MS students:
