@@ -218,6 +218,16 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         """
         return self.reached_iteration_limit(config) or self.reached_time_limit(config)
 
+    def _prepare_subproblem_solver_args(self, config):
+        """Return a fresh copy of subproblem solver kwargs with time limit."""
+        minlp_args = dict(config.minlp_solver_args)
+        if config.time_limit and config.minlp_solver == 'gams':
+            elapsed = get_main_elapsed_time(self.timing)
+            remaining = max(config.time_limit - elapsed, 1)
+            minlp_args['add_options'] = list(minlp_args.get('add_options', []))
+            minlp_args['add_options'].append('option reslim=%s;' % remaining)
+        return minlp_args
+
     def _solve_GDP_subproblem(self, external_var_value, search_type, config):
         """
         Solve the GDP subproblem with disjunctions fixed according to the external variable values.
@@ -262,12 +272,7 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
                 ).apply_to(subproblem, tmp=False, ignore_infeasible=False)
             except InfeasibleConstraintException:
                 return False, None
-            minlp_args = dict(config.minlp_solver_args)
-            if config.time_limit and config.minlp_solver == 'gams':
-                elapsed = get_main_elapsed_time(self.timing)
-                remaining = max(config.time_limit - elapsed, 1)
-                minlp_args['add_options'] = list(minlp_args.get('add_options', []))
-                minlp_args['add_options'].append('option reslim=%s;' % remaining)
+            minlp_args = self._prepare_subproblem_solver_args(config)
             try:
                 result = SolverFactory(config.minlp_solver).solve(
                     subproblem, **minlp_args
