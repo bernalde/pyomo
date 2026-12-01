@@ -1388,3 +1388,25 @@ class TestFBBT(FbbtTestBase, unittest.TestCase):
                     _before_child_handlers.pop(t, None)
                 else:
                     _before_child_handlers[t] = fcn
+
+    @unittest.skipUnless(numpy_available, "Test requires numpy")
+    def test_numpy_scalar_bounds_no_runtime_warning(self):
+        import warnings
+
+        for bound_type in (np.float64, np.float32, np.int64):
+            m = pyo.ConcreteModel()
+            m.x = pyo.Var(bounds=(bound_type(0), bound_type(1)))
+            m.y = pyo.Var(bounds=(bound_type(0), bound_type(1)))
+            m.z = pyo.Var()
+            m.c = pyo.Constraint(expr=m.x * m.y == 0)
+
+            with warnings.catch_warnings(record=True) as records:
+                warnings.simplefilter("always", RuntimeWarning)
+                self.tightener(m.c)
+                lb, ub = compute_bounds_on_expr(m.x * m.z)
+
+            self.assertEqual(records, [])
+            self.assertEqual(m.x.bounds, (0, 1))
+            self.assertEqual(m.y.bounds, (0, 1))
+            self.assertIsNone(lb)
+            self.assertIsNone(ub)
