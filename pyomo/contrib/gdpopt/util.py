@@ -99,11 +99,28 @@ def solve_continuous_problem(m, config):
         results = SolverFactory(config.nlp_solver).solve(m, **config.nlp_solver_args)
         return results
     else:
+        lp_solver = None
+        lp_solver_args = {}
+        for solver_attr, args_attr in (
+            ('mip_solver', 'mip_solver_args'),
+            ('relaxed_nlp_solver', 'relaxed_nlp_solver_args'),
+            ('minlp_solver', 'minlp_solver_args'),
+            ('nlp_solver', 'nlp_solver_args'),
+        ):
+            if solver_attr in config and config[solver_attr] is not None:
+                lp_solver = config[solver_attr]
+                lp_solver_args = config[args_attr] if args_attr in config else {}
+                break
+        if lp_solver is None:
+            raise ValueError(
+                "No solver configured to solve continuous LP problem. "
+                "Please specify mip_solver."
+            )
         logger.info(
             "Your model is an LP (linear program). "
-            "Using LP solver %s to solve." % config.mip_solver
+            "Using LP solver %s to solve." % lp_solver
         )
-        results = SolverFactory(config.mip_solver).solve(m, **config.mip_solver_args)
+        results = SolverFactory(lp_solver).solve(m, **lp_solver_args)
         return results
 
 

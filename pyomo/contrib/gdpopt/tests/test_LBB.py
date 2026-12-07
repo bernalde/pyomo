@@ -30,6 +30,7 @@ from pyomo.contrib.satsolver.satsolver import z3_available
 from pyomo.environ import (
     Binary,
     Constraint,
+    Param,
     SolverFactory,
     value,
     ConcreteModel,
@@ -39,7 +40,7 @@ from pyomo.environ import (
     minimize,
 )
 from pyomo.gdp import Disjunct, Disjunction
-from pyomo.opt import SolverResults, TerminationCondition
+from pyomo.opt import SolverResults, SolverStatus, TerminationCondition
 
 currdir = dirname(abspath(__file__))
 exdir = normpath(join(currdir, '..', '..', '..', '..', 'examples', 'gdp'))
@@ -83,9 +84,15 @@ class TestGDPopt_LBB_TimeLimit(unittest.TestCase):
         config.minlp_solver = 'gams'
         config.minlp_solver_args = {'add_options': ['option optcr=0;']}
         config.relaxed_nlp_solver_args = {'add_options': ['option optca=0;']}
+        config.mip_solver_args = {'add_options': ['option optcr=0.01;']}
 
         with time_code(solver.timing, 'total', is_main_timer=True):
-            for relaxed_solver in (None, 'gams'):
+            for mip_solver_opt, relaxed_solver in (
+                (None, None),
+                (None, 'gams'),
+                ('gams', 'gams'),
+            ):
+                config.mip_solver = mip_solver_opt
                 config.relaxed_nlp_solver = relaxed_solver
                 # Two successive node solves expose accumulation of reslim options
                 # if the configured add_options list is reused.
@@ -105,6 +112,94 @@ class TestGDPopt_LBB_TimeLimit(unittest.TestCase):
         self.assertEqual(
             config.relaxed_nlp_solver_args['add_options'], ['option optca=0;']
         )
+        self.assertEqual(config.mip_solver_args['add_options'], ['option optcr=0.01;'])
+
+    def test_optimal_continuous_lp_node_tightens_missing_dual_bound(self):
+        class _StubOptimalLPBoundSolver:
+            def __init__(self, lb, ub, x_val):
+                self._lb = lb
+                self._ub = ub
+                self._x_val = x_val
+
+            def available(self, exception_flag=True):
+                return True
+
+            def solve(self, model, **kwds):
+                model.x.set_value(self._x_val)
+                res = SolverResults()
+                res.solver.status = SolverStatus.ok
+                res.solver.termination_condition = TerminationCondition.optimal
+                res.problem.lower_bound = self._lb
+                res.problem.upper_bound = self._ub
+                return res
+
+        cases = [
+            ('min_nan_lb', minimize, float('nan'), 7.0, 7.0, 7.0),
+            ('min_zero_lb', minimize, 0.0, 7.0, 7.0, 7.0),
+            ('max_nan_ub', maximize, 4.0, float('nan'), 4.0, -4.0),
+            ('max_zero_ub', maximize, 4.0, 0.0, 4.0, -4.0),
+        ]
+        for case_name, sense, res_lb, res_ub, x_val, expected_bound in cases:
+            with self.subTest(case=case_name):
+                solver_name = f'_test_lbb_lp_bound_{case_name}'
+
+                def _factory(_lb=res_lb, _ub=res_ub, _x=x_val):
+                    return _StubOptimalLPBoundSolver(_lb, _ub, _x)
+
+                SolverFactory.register(solver_name)(_factory)
+                try:
+                    m = ConcreteModel()
+                    m.x = Var(bounds=(0, 10))
+                    m.c = Constraint(expr=m.x >= 4)
+                    m.obj = Objective(expr=m.x, sense=sense)
+
+                    lbb = GDP_LBB_Solver()
+                    lbb.pyomo_results = SolverResults()
+                    lbb.pyomo_results.problem.sense = sense
+                    lbb.original_util_block = add_util_block(m)
+                    add_algebraic_variable_list(lbb.original_util_block)
+
+                    config = lbb.CONFIG()
+                    config.mip_solver = solver_name
+                    config.integer_tolerance = 1e-5
+                    config.time_limit = None
+
+                    lb, ub = lbb._solve_rnGDP_subproblem(m, config)
+                    self.assertAlmostEqual(lb, expected_bound, places=6)
+                    self.assertAlmostEqual(ub, expected_bound, places=6)
+                    self.assertAlmostEqual(value(m.x), x_val, places=6)
+                finally:
+                    SolverFactory.unregister(solver_name)
+
+        # Unfixed discrete variables (MILP with nonzero optimality gap) must
+        # preserve the solver's dual bound rather than overwriting lb with ub.
+        milp_solver_name = '_test_lbb_milp_gap_bound'
+        SolverFactory.register(milp_solver_name)(
+            lambda: _StubOptimalLPBoundSolver(5.0, 7.0, 7.0)
+        )
+        try:
+            m = ConcreteModel()
+            m.x = Var(bounds=(0, 10))
+            m.y = Var(domain=Binary)
+            m.c = Constraint(expr=m.x + m.y >= 1)
+            m.obj = Objective(expr=m.x + m.y, sense=minimize)
+
+            lbb = GDP_LBB_Solver()
+            lbb.pyomo_results = SolverResults()
+            lbb.pyomo_results.problem.sense = minimize
+            lbb.original_util_block = add_util_block(m)
+            add_algebraic_variable_list(lbb.original_util_block)
+
+            config = lbb.CONFIG()
+            config.mip_solver = milp_solver_name
+            config.integer_tolerance = 1e-5
+            config.time_limit = None
+
+            lb, ub = lbb._solve_rnGDP_subproblem(m, config)
+            self.assertAlmostEqual(lb, 5.0, places=6)
+            self.assertAlmostEqual(ub, 7.0, places=6)
+        finally:
+            SolverFactory.unregister(milp_solver_name)
 
 
 @unittest.skipUnless(
@@ -300,31 +395,156 @@ class TestGDPoptLBBNodeSolverDispatch(unittest.TestCase):
         self.assertAlmostEqual(value(m.x), 1.0, places=6)
 
     def test_linear_gdp_solve_uses_mip_solver_not_minlp_solver(self):
+        for solve_local in (False, True):
+            with self.subTest(solve_local_rnGDP=solve_local):
+                m = ConcreteModel()
+                m.x = Var(bounds=(0, 10))
+                m.y = Var(bounds=(0, 10))
+                m.d1 = Disjunct()
+                m.d2 = Disjunct()
+                m.d1.c = Constraint(expr=m.x + m.y <= 2)
+                m.d2.c = Constraint(expr=m.x - m.y >= 1)
+                m.disj = Disjunction(expr=[m.d1, m.d2])
+                m.obj = Objective(expr=m.x + 2 * m.y, sense=maximize)
+
+                results = SolverFactory('gdpopt.lbb').solve(
+                    m,
+                    solve_local_rnGDP=solve_local,
+                    mip_solver='glpk',
+                    minlp_solver='gams',
+                    minlp_solver_args={'solver': 'dicopt'},
+                    local_minlp_solver='gams',
+                    local_minlp_solver_args={'solver': 'dicopt'},
+                )
+
+                self.assertEqual(
+                    results.solver.termination_condition, TerminationCondition.optimal
+                )
+                self.assertAlmostEqual(results.problem.lower_bound, 28.0, places=5)
+                self.assertAlmostEqual(results.problem.upper_bound, 28.0, places=5)
+                self.assertAlmostEqual(value(m.x), 10.0, places=5)
+                self.assertAlmostEqual(value(m.y), 9.0, places=5)
+                self.assertAlmostEqual(value(m.obj), 28.0, places=5)
+
+    def test_continuous_lp_with_lbb_handles_default_and_explicit_mip_solver(self):
+        for label, solver_name, solve_kwargs in [
+            ('lbb_default_mip_solver', 'gdpopt.lbb', dict(minlp_solver='glpk')),
+            (
+                'meta_lbb_default_mip_solver',
+                'gdpopt',
+                dict(algorithm='LBB', minlp_solver='glpk'),
+            ),
+            ('lbb_explicit_mip_solver', 'gdpopt.lbb', dict(mip_solver='glpk')),
+        ]:
+            with self.subTest(case=label):
+                m = ConcreteModel()
+                m.x = Var(bounds=(0, 10))
+                m.c = Constraint(expr=m.x >= 3)
+                m.obj = Objective(expr=m.x)
+
+                results = SolverFactory(solver_name).solve(m, **solve_kwargs)
+                self.assertAlmostEqual(results.problem.lower_bound, 3.0, places=5)
+                self.assertAlmostEqual(results.problem.upper_bound, 3.0, places=5)
+                self.assertAlmostEqual(value(m.x), 3.0, places=5)
+                self.assertAlmostEqual(value(m.obj), 3.0, places=5)
+
+    def test_zero_multiplied_nonlinear_node_not_dispatched_to_mip_solver(self):
+        for case_name, make_model in [
+            ('mutable_param_zero', lambda: self._make_zero_param_nonlinear_model()),
+            ('fixed_var_zero', lambda: self._make_fixed_zero_nonlinear_model()),
+        ]:
+            with self.subTest(case=case_name):
+                m = make_model()
+                solver = self._make_lbb_solver(m)
+                self.assertFalse(solver._is_linear_subproblem(m))
+
+                config = self._make_config(solver, relaxed_nlp_solver='ipopt')
+                config.mip_solver = 'glpk'
+                config.mip_solver_args = dict(tee=True, options={'mipgap': 0.02})
+
+                with capture_output() as output:
+                    solver._solve_rnGDP_subproblem(m, config)
+
+                self._assert_ipopt_output(output.getvalue())
+                self.assertAlmostEqual(value(m.x), 1.0, places=5)
+
+    def _make_zero_param_nonlinear_model(self):
         m = ConcreteModel()
-        m.x = Var(bounds=(0, 10))
-        m.y = Var(bounds=(0, 10))
-        m.d1 = Disjunct()
-        m.d2 = Disjunct()
-        m.d1.c = Constraint(expr=m.x + m.y <= 2)
-        m.d2.c = Constraint(expr=m.x - m.y >= 1)
-        m.disj = Disjunction(expr=[m.d1, m.d2])
-        m.obj = Objective(expr=m.x + 2 * m.y, sense=maximize)
+        m.x = Var(bounds=(0, 10), initialize=2.0)
+        m.p0 = Param(initialize=0.0, mutable=True)
+        m.c = Constraint(expr=m.p0 * m.x**2 + m.x >= 1)
+        m.obj = Objective(expr=m.x)
+        return m
 
-        results = SolverFactory('gdpopt.lbb').solve(
-            m,
-            mip_solver='glpk',
-            minlp_solver='gams',
-            minlp_solver_args={'solver': 'dicopt'},
-            local_minlp_solver='gams',
-            local_minlp_solver_args={'solver': 'dicopt'},
-        )
+    def _make_fixed_zero_nonlinear_model(self):
+        m = ConcreteModel()
+        m.x = Var(bounds=(0, 10), initialize=2.0)
+        m.y = Var(domain=Binary, initialize=0)
+        m.y.fix(0)
+        m.c = Constraint(expr=m.y * m.x**2 + m.x >= 1)
+        m.obj = Objective(expr=m.x)
+        return m
 
-        self.assertEqual(
-            results.solver.termination_condition, TerminationCondition.optimal
-        )
-        self.assertAlmostEqual(value(m.x), 10.0, places=5)
-        self.assertAlmostEqual(value(m.y), 9.0, places=5)
-        self.assertAlmostEqual(value(m.obj), 28.0, places=5)
+    @unittest.skipUnless(
+        SolverFactory('gams').available(exception_flag=False)
+        and SolverFactory('gams').license_is_valid(),
+        'GAMS solver is not available',
+    )
+    def test_linear_gdp_solve_with_gams_mip_solver(self):
+        gams_subsolvers = ['cbc', 'cplex']
+        gams_version = SolverFactory('gams').version()
+        if gams_version and gams_version >= (39, 0, 0):
+            gams_subsolvers.append('highs')
+        for gams_subsolver in gams_subsolvers:
+            with self.subTest(gams_subsolver=gams_subsolver):
+                # Maximize linear GDP from Pyomo/pyomo#3952 (true opt = 28.0)
+                m_max = ConcreteModel()
+                m_max.x = Var(bounds=(0, 10))
+                m_max.y = Var(bounds=(0, 10))
+                m_max.d1 = Disjunct()
+                m_max.d2 = Disjunct()
+                m_max.d1.c = Constraint(expr=m_max.x + m_max.y <= 2)
+                m_max.d2.c = Constraint(expr=m_max.x - m_max.y >= 1)
+                m_max.disj = Disjunction(expr=[m_max.d1, m_max.d2])
+                m_max.obj = Objective(expr=m_max.x + 2 * m_max.y, sense=maximize)
+
+                res_max = SolverFactory('gdpopt.lbb').solve(
+                    m_max,
+                    mip_solver='gams',
+                    mip_solver_args={'solver': gams_subsolver},
+                    minlp_solver='gams',
+                    minlp_solver_args={'solver': 'dicopt'},
+                )
+                self.assertEqual(
+                    res_max.solver.termination_condition, TerminationCondition.optimal
+                )
+                self.assertAlmostEqual(res_max.problem.lower_bound, 28.0, places=5)
+                self.assertAlmostEqual(res_max.problem.upper_bound, 28.0, places=5)
+                self.assertAlmostEqual(value(m_max.obj), 28.0, places=5)
+
+                # Minimize linear GDP (true opt = 6.0, d1 gives 7.0)
+                m_min = ConcreteModel()
+                m_min.x = Var(bounds=(0, 10))
+                m_min.d1 = Disjunct()
+                m_min.d2 = Disjunct()
+                m_min.d1.c = Constraint(expr=m_min.x >= 7)
+                m_min.d2.c = Constraint(expr=m_min.x >= 6)
+                m_min.disj = Disjunction(expr=[m_min.d1, m_min.d2])
+                m_min.obj = Objective(expr=m_min.x, sense=minimize)
+
+                res_min = SolverFactory('gdpopt.lbb').solve(
+                    m_min,
+                    mip_solver='gams',
+                    mip_solver_args={'solver': gams_subsolver},
+                    minlp_solver='gams',
+                    minlp_solver_args={'solver': 'dicopt'},
+                )
+                self.assertEqual(
+                    res_min.solver.termination_condition, TerminationCondition.optimal
+                )
+                self.assertAlmostEqual(res_min.problem.lower_bound, 6.0, places=5)
+                self.assertAlmostEqual(res_min.problem.upper_bound, 6.0, places=5)
+                self.assertAlmostEqual(value(m_min.obj), 6.0, places=5)
 
 
 @unittest.skipUnless(
