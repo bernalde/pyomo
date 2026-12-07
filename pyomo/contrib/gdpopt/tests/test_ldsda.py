@@ -70,6 +70,60 @@ class TestGDPoptLDSDA(unittest.TestCase):
             )
             self.assertAlmostEqual(value(model.obj), -23.305325, places=4)
 
+    def test_ldsda_registered_in_gdpopt_meta_solver(self):
+        self.assertIn('LDSDA', _supported_algorithms)
+        self.assertEqual(_supported_algorithms['LDSDA'][0], 'gdpopt.ldsda')
+        self.assertIn('mip_solver', GDP_LDSDA_Solver.CONFIG)
+        self.assertIn('mip_solver_args', GDP_LDSDA_Solver.CONFIG)
+
+    @unittest.skipUnless(
+        SolverFactory('glpk').available(exception_flag=False),
+        'GLPK solver is not available',
+    )
+    def test_meta_solver_dispatches_to_ldsda(self):
+        m = ConcreteModel()
+        m.x = Var(bounds=(0, 10))
+        m.d1 = Disjunct()
+        m.d2 = Disjunct()
+        m.d1.c = Constraint(expr=m.x >= 5)
+        m.d2.c = Constraint(expr=m.x >= 2)
+        m.disj = Disjunction(expr=[m.d1, m.d2])
+        m.obj = Objective(expr=m.x)
+
+        result = SolverFactory('gdpopt').solve(
+            m,
+            algorithm='LDSDA',
+            starting_point=[1],
+            disjunction_list=[m.disj],
+            minlp_solver='glpk',
+            minlp_solver_args={},
+        )
+        self.assertIn('LDSDA', result.solver.name)
+        self.assertAlmostEqual(result.problem.upper_bound, 2.0, places=5)
+        self.assertAlmostEqual(value(m.obj), 2.0, places=5)
+        self.assertAlmostEqual(value(m.x), 2.0, places=5)
+        self.assertTrue(value(m.d2.indicator_var))
+        self.assertFalse(value(m.d1.indicator_var))
+
+    @unittest.skipUnless(
+        SolverFactory('glpk').available(exception_flag=False),
+        'GLPK solver is not available',
+    )
+    def test_meta_solver_ldsda_solves_continuous_lp(self):
+        m = ConcreteModel()
+        m.x = Var(bounds=(0, 10))
+        m.c = Constraint(expr=m.x >= 3)
+        m.obj = Objective(expr=m.x)
+
+        result = SolverFactory('gdpopt').solve(
+            m, algorithm='LDSDA', mip_solver='glpk', mip_solver_args={}
+        )
+        self.assertIn('LDSDA', result.solver.name)
+        self.assertAlmostEqual(result.problem.lower_bound, 3.0, places=5)
+        self.assertAlmostEqual(result.problem.upper_bound, 3.0, places=5)
+        self.assertAlmostEqual(value(m.obj), 3.0, places=5)
+        self.assertAlmostEqual(value(m.x), 3.0, places=5)
+
 
 class TestLDSDALinearSearchUnit(unittest.TestCase):
     def test_line_search_tuple_unpacking(self):
@@ -298,40 +352,6 @@ class TestLDSDAUnits(unittest.TestCase):
 
         # 4. Verify it returns False (because the solver failed)
         self.assertFalse(result)
-
-    def test_ldsda_registered_in_gdpopt_meta_solver(self):
-        self.assertIn('LDSDA', _supported_algorithms)
-        self.assertEqual(_supported_algorithms['LDSDA'][0], 'gdpopt.ldsda')
-        self.assertNotIn('mip_solver', GDP_LDSDA_Solver.CONFIG)
-        self.assertNotIn('mip_solver_args', GDP_LDSDA_Solver.CONFIG)
-
-    @unittest.skipUnless(
-        SolverFactory('glpk').available(exception_flag=False),
-        'GLPK solver is not available',
-    )
-    def test_meta_solver_dispatches_to_ldsda(self):
-        m = ConcreteModel()
-        m.x = Var(bounds=(0, 10))
-        m.d1 = Disjunct()
-        m.d2 = Disjunct()
-        m.d1.c = Constraint(expr=m.x >= 5)
-        m.d2.c = Constraint(expr=m.x >= 2)
-        m.disj = Disjunction(expr=[m.d1, m.d2])
-        m.obj = Objective(expr=m.x)
-
-        result = SolverFactory('gdpopt').solve(
-            m,
-            algorithm='LDSDA',
-            starting_point=[1],
-            disjunction_list=[m.disj],
-            minlp_solver='glpk',
-            minlp_solver_args={},
-        )
-        self.assertEqual(result.problem.upper_bound, 2.0)
-        self.assertAlmostEqual(value(m.obj), 2.0, places=5)
-        self.assertAlmostEqual(value(m.x), 2.0, places=5)
-        self.assertTrue(value(m.d2.indicator_var))
-        self.assertFalse(value(m.d1.indicator_var))
 
 
 if __name__ == '__main__':

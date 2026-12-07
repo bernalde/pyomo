@@ -26,6 +26,7 @@ from pyomo.contrib.gdpopt.create_oa_subproblems import (
 from pyomo.contrib.gdpopt.config_options import (
     _add_nlp_solver_configs,
     _add_ldsda_configs,
+    _add_mip_solver_configs,
     _add_tolerance_configs,
     _add_nlp_solve_configs,
 )
@@ -111,6 +112,7 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
     """
 
     CONFIG = _GDPoptAlgorithm.CONFIG()
+    _add_mip_solver_configs(CONFIG)
     _add_nlp_solver_configs(CONFIG, default_solver='ipopt')
     _add_nlp_solve_configs(
         CONFIG, default_nlp_init_method=restore_vars_to_original_values
