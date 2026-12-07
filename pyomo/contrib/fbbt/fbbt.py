@@ -1281,11 +1281,14 @@ class _FBBTVisitorRootToLeaf(ExpressionValueVisitor):
 
         if not node.is_potentially_variable():
             lb, ub = self.bnds_dict[node]
-            if abs(lb - value(node)) > self.feasibility_tol:
+            node_val = value(node)
+            if node_val.__class__ in native_numeric_types:
+                node_val = interval._as_native_numeric(node_val)
+            if abs(lb - node_val) > self.feasibility_tol:
                 raise InfeasibleConstraintException(
                     'Detected an infeasible constraint.'
                 )
-            if abs(ub - value(node)) > self.feasibility_tol:
+            if abs(ub - node_val) > self.feasibility_tol:
                 raise InfeasibleConstraintException(
                     'Detected an infeasible constraint.'
                 )

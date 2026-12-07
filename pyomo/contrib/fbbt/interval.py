@@ -11,7 +11,11 @@ import math
 import logging
 import numbers
 from pyomo.common.errors import InfeasibleConstraintException, IntervalException
-from pyomo.common.numeric_types import native_complex_types, native_integer_types
+from pyomo.common.numeric_types import (
+    native_complex_types,
+    native_integer_types,
+    native_numeric_types,
+)
 
 logger = logging.getLogger(__name__)
 inf = float('inf')
@@ -34,6 +38,8 @@ def _as_native_numeric(val):
         isinstance(val, numbers.Integral) and not isinstance(val, bool)
     ):
         return int(val)
+    if cls in native_numeric_types:
+        return float(val)
     if cls in native_complex_types or (
         isinstance(val, numbers.Complex) and not isinstance(val, numbers.Real)
     ):

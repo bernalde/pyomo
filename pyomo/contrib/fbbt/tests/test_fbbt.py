@@ -1429,6 +1429,12 @@ class TestFBBT(FbbtTestBase, unittest.TestCase):
             m_inf.c = pyo.Constraint(expr=m_inf.x <= np.float64(np.inf))
             self.tightener(m_inf.c)
 
+            m_param_inf = pyo.ConcreteModel()
+            m_param_inf.x = pyo.Var(bounds=(0, 1))
+            m_param_inf.p = pyo.Param(initialize=np.float64(np.inf), mutable=True)
+            m_param_inf.c = pyo.Constraint(expr=m_param_inf.x <= m_param_inf.p)
+            self.tightener(m_param_inf.c)
+
             m_pow = pyo.ConcreteModel()
             m_pow.x = pyo.Var(bounds=(np.float64(0), np.float64(1e200)))
             m_pow.c = pyo.Constraint(expr=m_pow.x * m_pow.x <= 4)
