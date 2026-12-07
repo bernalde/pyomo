@@ -524,7 +524,7 @@ class Test(unittest.TestCase):
         self.assertIn("x.l = 0;\n", gms2)
         self.assertNotIn("GAMS_OBJECTIVE.l =", gms2)
 
-        # Non-finite / domain-error objective evaluation -> omit GAMS_OBJECTIVE.l
+        # Domain-error objective evaluation -> omit GAMS_OBJECTIVE.l
         m3 = ConcreteModel()
         m3.x = Var(bounds=(-10, 10), initialize=-1.0)
         m3.c = Constraint(expr=m3.x >= 1)
@@ -535,6 +535,40 @@ class Test(unittest.TestCase):
         gms3 = outs3.getvalue()
         self.assertIn("x.l = -1;\n", gms3)
         self.assertNotIn("GAMS_OBJECTIVE.l =", gms3)
+
+        # Non-finite (inf / nan), complex, OverflowError, and GAMS special-value
+        # range (|val| >= 1e299) objective evaluations -> omit GAMS_OBJECTIVE.l
+        for init_val, obj_builder in (
+            (float("inf"), lambda x: x),
+            (float("nan"), lambda x: x),
+            (-1.0, lambda x: x**0.5),
+            (1000.0, lambda x: exp(x)),
+            (700.0, lambda x: exp(x)),
+        ):
+            m_bad = ConcreteModel()
+            m_bad.x = Var(initialize=init_val)
+            m_bad.c = Constraint(expr=m_bad.x <= 10)
+            m_bad.obj = Objective(expr=obj_builder(m_bad.x))
+
+            outs_bad = StringIO()
+            m_bad.write(
+                outs_bad, format="gams", io_options=dict(symbolic_solver_labels=True)
+            )
+            self.assertNotIn("GAMS_OBJECTIVE.l =", outs_bad.getvalue())
+
+        # Constant / fixed-variable objective still emits GAMS_OBJECTIVE.l
+        m_const = ConcreteModel()
+        m_const.x = Var(bounds=(0, 10), initialize=2.0)
+        m_const.x.fix()
+        m_const.y = Var(bounds=(0, 10), initialize=1.0)
+        m_const.c = Constraint(expr=m_const.x + m_const.y >= 1)
+        m_const.obj = Objective(expr=m_const.x + 3.0)
+
+        outs_const = StringIO()
+        m_const.write(
+            outs_const, format="gams", io_options=dict(symbolic_solver_labels=True)
+        )
+        self.assertIn("GAMS_OBJECTIVE.l = 5;\n", outs_const.getvalue())
 
 
 class TestGams_writer(unittest.TestCase):

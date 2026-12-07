@@ -760,13 +760,21 @@ class ProblemWriter_gams(AbstractProblemWriter):
                 output_file.write("%s.l = %s;\n" % (var_name, ftoa(var.value, False)))
 
         if warmstart:
+            obj_val_str = None
             try:
                 obj_val = value(obj.expr, exception=False)
-                obj_val_finite = obj_val is not None and math.isfinite(obj_val)
+                # GAMS reserves magnitudes > 1e299 for special values (+INF/-INF/UNDF)
+                # and aborts SOLVE on level values >= 1e300.
+                if (
+                    obj_val is not None
+                    and math.isfinite(obj_val)
+                    and abs(obj_val) < 1e299
+                ):
+                    obj_val_str = ftoa(obj_val, False)
             except (ArithmeticError, ValueError, TypeError):
-                obj_val_finite = False
-            if obj_val_finite:
-                output_file.write("GAMS_OBJECTIVE.l = %s;\n" % ftoa(obj_val, False))
+                obj_val_str = None
+            if obj_val_str is not None:
+                output_file.write("GAMS_OBJECTIVE.l = %s;\n" % obj_val_str)
 
         if warn_int_bounds:
             logger.warning(
