@@ -175,6 +175,9 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
         self.assertFalse(is_feasible(m_bin, config))
         m_bin.b.set_value(1.0)
         self.assertTrue(is_feasible(m_bin, config))
+        m_bin.b.set_value(True)
+        m_bin.c = Constraint(expr=m_bin.b == 1)
+        self.assertTrue(is_feasible(m_bin, config))
 
         # Exact zero-tolerance boundary check (> vs >=)
         zero_cfg = GDP_RIC_Solver.CONFIG()
@@ -302,15 +305,25 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
     @unittest.skipUnless(ipopt_available, 'Ipopt not available')
     def test_live_ipopt_acceptable_level_infeasible_rejected(self):
         m = ConcreteModel()
-        m.x = Var(bounds=(0, 5), initialize=1.0)
-        m.y = Var(bounds=(0, 5), initialize=1.0)
+        m.x = Var(bounds=(0, 10), initialize=1.0)
+        m.y = Var(bounds=(0, 10), initialize=1.0)
         m.c1 = Constraint(expr=m.x**2 + m.y**2 <= 2.0)
         m.c2 = Constraint(expr=m.x + m.y >= 2.005)
-        m.obj = Objective(expr=m.x + m.y)
-        res = SolverFactory('ipopt').solve(m)
+        m.obj = Objective(expr=m.x)
+        res = SolverFactory('ipopt').solve(
+            m,
+            options={
+                'acceptable_iter': 1,
+                'acceptable_tol': 1e2,
+                'acceptable_dual_inf_tol': 1e10,
+                'acceptable_compl_inf_tol': 1e2,
+            },
+        )
+        self.assertEqual(res.solver.termination_condition, tc.optimal)
+        self.assertIn('solved to acceptable level', str(res.solver.message).lower())
         config = GDP_RIC_Solver.CONFIG()
         out = process_nonlinear_problem_results(res, m, 'NLP', config)
-        self.assertIn(out, (tc.noSolution, tc.infeasible))
+        self.assertIs(out, tc.noSolution)
 
     def test_enumerate_ignores_stale_var_on_deactivated_disjunct(self):
         solver_name = '_gdpopt_test_stale_deactivated_disjunct_solver'

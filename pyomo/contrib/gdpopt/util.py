@@ -392,8 +392,9 @@ class fix_discrete_problem_solution_in_subproblem(fix_discrete_solution_in_subpr
 def is_feasible(model, config):
     """Checks to see if the algebraic model is feasible in its current state.
 
-    Checks variable bounds and active constraints. Not for use with
-    untransformed GDP models.
+    Checks active constraints, active objectives, variable bounds, and discrete
+    integrality against configured tolerances. Not for use with untransformed
+    GDP models.
 
     """
     disj = next(model.component_data_objects(ctype=Disjunct, active=True), None)
@@ -408,11 +409,7 @@ def is_feasible(model, config):
     config.logger.debug('Checking if model is feasible.')
 
     def _is_finite_real(val):
-        return (
-            isinstance(val, numbers.Real)
-            and not isinstance(val, bool)
-            and math.isfinite(val)
-        )
+        return isinstance(val, numbers.Real) and math.isfinite(val)
 
     vars_to_check = ComponentSet(
         model.component_data_objects(ctype=Var, active=True, descend_into=True)
