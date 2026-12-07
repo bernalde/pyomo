@@ -7,6 +7,7 @@
 # software.  This software is distributed under the BSD License.
 # ____________________________________________________________________________________
 
+import time
 from types import SimpleNamespace
 
 from pyomo.common.collections import Bunch
@@ -18,7 +19,6 @@ from pyomo.environ import (
     Constraint,
     Objective,
     SolverFactory,
-    TransformationFactory,
     Var,
     maximize,
     minimize,
@@ -306,14 +306,13 @@ class TestLDSDADirectSolverCompat(unittest.TestCase):
 
     def test_mid_loop_time_limit_propagates_to_solve_results_without_phantom_iter(self):
         solver_name = '_gdpopt_test_ldsda_slow_solver'
-        import time
 
         class _SlowSolver:
             def available(self, exception_flag=True):
                 return True
 
             def solve(self, subproblem, **kwargs):
-                time.sleep(0.06)
+                time.sleep(0.15)
                 res = SolverResults()
                 res.solver.status = SolverStatus.ok
                 res.solver.termination_condition = tc.optimal
@@ -334,7 +333,7 @@ class TestLDSDADirectSolverCompat(unittest.TestCase):
                 starting_point=[2],
                 disjunction_list=[m.disj],
                 direction_norm='L2',
-                time_limit=0.10,
+                time_limit=0.25,
                 iterlim=2,
             )
         finally:
