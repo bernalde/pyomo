@@ -28,7 +28,11 @@ from pyomo.core.base.label import NumericLabeler
 from pyomo.core.staleflag import StaleFlagManager
 from pyomo.scripting.solve_config import default_config_block
 from pyomo.contrib.solver.common.config import SolverConfig, PersistentSolverConfig
-from pyomo.contrib.solver.common.util import get_objective
+from pyomo.contrib.solver.common.util import (
+    NoFeasibleSolutionError,
+    NoSolutionError,
+    get_objective,
+)
 from pyomo.contrib.solver.common.results import (
     Results,
     SolutionStatus,
@@ -569,9 +573,23 @@ class LegacySolverWrapper:
             SolutionStatus.optimal,
         )
         if load_solutions:
-            if has_solution:
-                results.solution_loader.load_solution()
-        elif has_solution or results.incumbent_objective is not None:
+            if (
+                results.solution_loader is not None
+                and results.solution_status != SolutionStatus.noSolution
+            ):
+                timer = getattr(results.timing_info, 'timer', None)
+                if timer is not None:
+                    timer.start('load solution')
+                try:
+                    results.solution_loader.load_solution()
+                except (NoSolutionError, NoFeasibleSolutionError):
+                    pass
+                finally:
+                    if timer is not None:
+                        timer.stop('load solution')
+        elif results.solution_loader is not None and (
+            has_solution or results.incumbent_objective is not None
+        ):
             for var, val in results.solution_loader.get_vars().items():
                 legacy_soln.variable[symbol_map.getSymbol(var)] = {'Value': val}
             if hasattr(model, 'dual') and model.dual.import_enabled():
