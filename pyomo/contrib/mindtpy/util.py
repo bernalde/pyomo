@@ -43,7 +43,7 @@ pyomo_nlp = attempt_import('pyomo.contrib.pynumero.interfaces.pyomo_nlp')[0]
 numpy = attempt_import('numpy')[0]
 
 
-def create_quadratic_repn_visitor():
+def create_degree_repn_visitors():
     """Create paired linear and quadratic repn visitors for degree checks."""
     return (
         LinearRepnVisitor(
@@ -57,7 +57,7 @@ def create_quadratic_repn_visitor():
     )
 
 
-def get_expression_degree(expr, visitor=None):
+def get_expression_degree(expr, visitors=None):
     """Classify an expression's structural degree using repn visitors.
 
     Uses ``LinearRepnVisitor`` first so degree 0/1 classification matches
@@ -69,7 +69,7 @@ def get_expression_degree(expr, visitor=None):
     ----------
     expr : Pyomo expression or numeric constant
         Expression to classify.
-    visitor : tuple of (LinearRepnVisitor, QuadraticRepnVisitor), optional
+    visitors : tuple of (LinearRepnVisitor, QuadraticRepnVisitor), optional
         Shared visitor pair to reuse across multiple expressions.
 
     Returns
@@ -81,10 +81,10 @@ def get_expression_degree(expr, visitor=None):
         quadratic visitor), and None for higher-degree or general nonlinear
         expressions.
     """
-    if visitor is None:
-        linear_visitor, quad_visitor = create_quadratic_repn_visitor()
+    if visitors is None:
+        linear_visitor, quad_visitor = create_degree_repn_visitors()
     else:
-        linear_visitor, quad_visitor = visitor
+        linear_visitor, quad_visitor = visitors
     linear_repn = linear_visitor.walk_expression(expr)
     if linear_repn.nonlinear is None:
         return 1 if linear_repn.linear else 0

@@ -57,7 +57,7 @@ from pyomo.contrib.gdpopt.solve_discrete_problem import (
 )
 from pyomo.contrib.gdpopt.convexity import model_is_not_certified_convex
 from pyomo.contrib.mindtpy.util import (
-    create_quadratic_repn_visitor,
+    create_degree_repn_visitors,
     generate_norm1_objective_function,
     generate_norm2sq_objective_function,
     generate_norm_inf_objective_function,
@@ -648,9 +648,9 @@ class _MindtPyAlgorithm:
         util_block.constraint_degrees = ComponentMap()
         util_block.has_quadratic_constraints = False
         util_block.has_nonquadratic_constraints = False
-        repn_visitor = create_quadratic_repn_visitor()
+        repn_visitors = create_degree_repn_visitors()
         for c in util_block.constraint_list:
-            degree = get_expression_degree(c.body, repn_visitor)
+            degree = get_expression_degree(c.body, repn_visitors)
             util_block.constraint_degrees[c] = degree
             if degree in self.mip_constraint_polynomial_degree:
                 util_block.linear_constraint_list.append(c)
@@ -669,7 +669,7 @@ class _MindtPyAlgorithm:
         util_block.objective_polynomial_degree = None
         if len(util_block.objective_list) == 1:
             util_block.objective_polynomial_degree = get_expression_degree(
-                util_block.objective_list[0].expr, repn_visitor
+                util_block.objective_list[0].expr, repn_visitors
             )
 
         # Identify the non-fixed variables in (potentially) active constraints and
@@ -970,7 +970,7 @@ class _MindtPyAlgorithm:
         self.results.problem.sense = main_obj.sense
         self.objective_sense = main_obj.sense
 
-        repn_visitor = create_quadratic_repn_visitor()
+        repn_visitors = None
         if (
             len(util_block.objective_list) == 1
             and util_block.objective_list[0] is main_obj
@@ -978,7 +978,8 @@ class _MindtPyAlgorithm:
         ):
             main_obj_degree = util_block.objective_polynomial_degree
         else:
-            main_obj_degree = get_expression_degree(main_obj.expr, repn_visitor)
+            repn_visitors = create_degree_repn_visitors()
+            main_obj_degree = get_expression_degree(main_obj.expr, repn_visitors)
             util_block.objective_polynomial_degree = main_obj_degree
 
         # Move the objective to the constraints if it is nonlinear or move_objective is True.
@@ -1034,7 +1035,7 @@ class _MindtPyAlgorithm:
                             config.use_mcpp,
                             main_obj.sense,
                         )
-                else:
+                elif nonlinear_subexpr is not None:
                     epigraph_reformulation(
                         nonlinear_subexpr,
                         util_block.objective_value,
@@ -1067,8 +1068,10 @@ class _MindtPyAlgorithm:
                 util_block.objective_list.append(util_block.objective)
                 if not hasattr(util_block, 'constraint_degrees'):
                     util_block.constraint_degrees = ComponentMap()
+                if repn_visitors is None and util_block.objective_constr:
+                    repn_visitors = create_degree_repn_visitors()
                 for constr in util_block.objective_constr[:]:
-                    constr_degree = get_expression_degree(constr.body, repn_visitor)
+                    constr_degree = get_expression_degree(constr.body, repn_visitors)
                     util_block.constraint_degrees[constr] = constr_degree
                     if constr_degree in self.mip_constraint_polynomial_degree:
                         util_block.linear_constraint_list.append(constr)

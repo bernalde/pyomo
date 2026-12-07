@@ -17,7 +17,7 @@ from pyomo.repn import generate_standard_repn
 import pyomo.core.expr as EXPR
 from math import copysign
 from pyomo.contrib.mindtpy.util import (
-    create_quadratic_repn_visitor,
+    create_degree_repn_visitors,
     get_expression_degree,
     get_integer_solution,
     copy_var_list_values,
@@ -112,14 +112,14 @@ class LazyOACallback_cplex(
             constraint_degrees = getattr(
                 target_model.MindtPy_utils, 'constraint_degrees', None
             )
-            repn_visitor = None
+            repn_visitors = None
             for index, constr in enumerate(target_model.MindtPy_utils.constraint_list):
                 if constraint_degrees is not None and constr in constraint_degrees:
                     degree = constraint_degrees[constr]
                 else:
-                    if repn_visitor is None:
-                        repn_visitor = create_quadratic_repn_visitor()
-                    degree = get_expression_degree(constr.body, repn_visitor)
+                    if repn_visitors is None:
+                        repn_visitors = create_degree_repn_visitors()
+                    degree = get_expression_degree(constr.body, repn_visitors)
                 if degree in mindtpy_solver.mip_constraint_polynomial_degree:
                     continue
 
