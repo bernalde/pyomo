@@ -313,7 +313,7 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
         res = SolverFactory('ipopt').solve(
             m,
             options={
-                'acceptable_iter': 1,
+                'OF_acceptable_iter': 1,
                 'acceptable_tol': 1e2,
                 'acceptable_dual_inf_tol': 1e10,
                 'acceptable_compl_inf_tol': 1e2,
