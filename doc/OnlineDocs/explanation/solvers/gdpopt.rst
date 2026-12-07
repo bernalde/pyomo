@@ -19,7 +19,7 @@ Six algorithms are available in GDPopt:
 3. Relaxation with integer cuts (RIC)
 4. Logic-based branch-and-bound (LBB) [`Lee & Grossmann, 2001`_]
 5. Enumeration of discrete solutions (enumerate)
-6. Logic-based discrete steepest descent algorithm (LD-SDA) [`Ovalle et al., 2025`_]
+6. Logic-based discrete steepest descent algorithm (LD-SDA; invoked via ``gdpopt.ldsda``) [`Ovalle et al., 2025`_]
 
 Usage and implementation details for GDPopt can be found in the PSE 2018 paper
 (`Chen et al., 2018`_), or via its
@@ -47,7 +47,7 @@ The alternative is to instantiate an algorithm-specific GDPopt solver:
   >>> pyo.SolverFactory('gdpopt.loa').solve(model)
 
 In the above examples, GDPopt uses the GDPopt-LOA algorithm.
-Other algorithms may be used by specifying them in the ``algorithm`` argument when using the generic solver or by instantiating the algorithm-specific GDPopt solvers. All GDPopt options are listed below.
+Other algorithms may be used by specifying them in the ``algorithm`` argument when using the generic solver or by instantiating the algorithm-specific GDPopt solvers (note that LD-SDA is invoked via ``gdpopt.ldsda``). All GDPopt options are listed below.
 
 .. note::
 
@@ -192,6 +192,17 @@ To use the GDPopt-LBB solver, define your Pyomo GDP model as usual:
 
   >>> print([pyo.value(m.y1.indicator_var), pyo.value(m.y2.indicator_var)])
   [True, False]
+
+Enumeration of Discrete Solutions (enumerate)
+---------------------------------------------
+
+The GDPopt-enumerate solver enumerates all discrete solutions and solves the resulting subproblems to find the best solution:
+
+.. code::
+
+  >>> pyo.SolverFactory('gdpopt.enumerate').solve(model)
+
+For nonconvex problems, the algorithm is exact only if the subproblems are solved globally.
 
 Logic-based Discrete-Steepest Descent Algorithm (LD-SDA)
 --------------------------------------------------------

@@ -82,13 +82,16 @@ class GDPoptSolver:
     - Logic-based branch-and-bound (LBB)
     - Relaxation with integer cuts (RIC)
     - Enumeration of discrete solutions (enumerate)
-    - Logic-based discrete-steepest descent algorithm (LD-SDA)
+    - Logic-based discrete-steepest descent algorithm (LD-SDA; invoked via
+      ``gdpopt.ldsda``)
 
     This solver implementation was developed by Carnegie Mellon University in
     the research group of Ignacio Grossmann.
 
-    For nonconvex problems, LOA and LD-SDA may not report rigorous lower/upper
-    bounds.
+    For nonconvex problems, LOA may not report rigorous dual bounds, and
+    GLOA, RIC, and ``enumerate`` require a global NLP subsolver for global
+    optimality guarantees. LD-SDA is a local discrete search algorithm and
+    does not compute dual bounds.
 
     Questions: Please ask on StackOverflow using the ``pyomo`` tag, open an
     issue at <https://github.com/Pyomo/pyomo/issues>, and/or contact Qi Chen

@@ -22,6 +22,7 @@ from pyomo.common.collections import Bunch
 from pyomo.common.config import ConfigDict, ConfigValue
 from pyomo.common.dependencies import numpy_available
 from pyomo.common.fileutils import import_file, PYOMO_ROOT_DIR
+from pyomo.contrib.gdpopt.config_options import _supported_algorithms
 from pyomo.contrib.gdpopt.convexity import model_is_not_certified_convex
 from pyomo.contrib.gdpopt.gloa import GDP_GLOA_Solver
 from pyomo.contrib.gdpopt.loa import GDP_LOA_Solver
@@ -86,6 +87,17 @@ gurobi_available = (
 
 class TestGDPoptUnit(unittest.TestCase):
     """Real unit tests for GDPopt"""
+
+    def test_gdpopt_docstring_lists_implemented_algorithms(self):
+        doc = SolverFactory('gdpopt').__class__.__doc__
+        for alg in _supported_algorithms:
+            self.assertIn(alg, doc)
+        for token in ('LD-SDA', 'gdpopt.ldsda'):
+            self.assertIn(token, doc)
+        self.assertIn('does not compute dual bounds', doc)
+        self.assertNotIn('[pending]', doc)
+        self.assertNotIn('Partial surrogate cuts', doc)
+        self.assertNotIn('Generalized Bender', doc)
 
     def _setup_crossed_bound_state(self, solver, sense=maximize):
         solver.pyomo_results = SolverResults()
@@ -1997,14 +2009,6 @@ class TestConfigOptions(unittest.TestCase):
             )
         self.assertIn('using LBB algorithm', buf.getvalue())
         self.assertAlmostEqual(value(m.obj), -0.25)
-
-    def test_gdpopt_docstring_lists_implemented_algorithms(self):
-        doc = SolverFactory('gdpopt').__class__.__doc__
-        for alg in ('LOA', 'GLOA', 'LBB', 'RIC', 'enumerate', 'LD-SDA'):
-            self.assertIn(alg, doc)
-        self.assertNotIn('[pending]', doc)
-        self.assertNotIn('Partial surrogate cuts', doc)
-        self.assertNotIn('Generalized Bender', doc)
 
 
 if __name__ == '__main__':
