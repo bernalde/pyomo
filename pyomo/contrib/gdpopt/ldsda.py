@@ -11,6 +11,7 @@ from collections import namedtuple
 import enum
 import itertools as it
 import math
+import numbers
 import traceback
 from pyomo.common.config import document_kwargs_from_configdict
 from pyomo.common.errors import InfeasibleConstraintException
@@ -193,13 +194,18 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
 
         # Main loop
         locally_optimal = False
+        self._time_limit_reached = False
         while not locally_optimal:
             self.iteration += 1
             if self.any_termination_criterion_met(config):
                 break
             locally_optimal = self.neighbor_search(config)
+            if self._time_limit_reached:
+                break
             if not locally_optimal:
                 self.line_search(config)
+                if self._time_limit_reached:
+                    break
 
     def any_termination_criterion_met(self, config):
         """
@@ -224,7 +230,7 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         if config.time_limit and config.minlp_solver == 'gams':
             elapsed = get_main_elapsed_time(self.timing)
             remaining = max(config.time_limit - elapsed, 1)
-            minlp_args['add_options'] = list(minlp_args.get('add_options', []))
+            minlp_args['add_options'] = list(minlp_args.get('add_options') or [])
             minlp_args['add_options'].append('option reslim=%s;' % remaining)
         return minlp_args
 
@@ -506,6 +512,7 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
             if getattr(
                 getattr(self, 'timing', None), 'main_timer_start_time', None
             ) is not None and self.reached_time_limit(config):
+                self._time_limit_reached = True
                 break
             # Generate a neighbor point by applying the direction to the current point
             neighbor = tuple(map(sum, zip(self.current_point, direction)))
@@ -565,6 +572,7 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
             if getattr(
                 getattr(self, 'timing', None), 'main_timer_start_time', None
             ) is not None and self.reached_time_limit(config):
+                self._time_limit_reached = True
                 break
             next_point = tuple(map(sum, zip(self.current_point, self.best_direction)))
             if self._check_valid_neighbor(next_point):
@@ -609,28 +617,40 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         """
         if subproblem_result is None:
             return False
-        if subproblem_result.solver.termination_condition in {
-            tc.optimal,
-            tc.feasible,
-            tc.globallyOptimal,
-            tc.locallyOptimal,
-            tc.maxTimeLimit,
-            tc.maxIterations,
-            tc.maxEvaluations,
-        }:
+        term_cond = subproblem_result.solver.termination_condition
+        optimal_conditions = {tc.optimal, tc.globallyOptimal, tc.locallyOptimal}
+        if term_cond in (
+            optimal_conditions
+            | {tc.feasible, tc.maxTimeLimit, tc.maxIterations, tc.maxEvaluations}
+        ):
             primal_bound = (
                 subproblem_result.problem.upper_bound
                 if self.objective_sense == minimize
                 else subproblem_result.problem.lower_bound
             )
-            if primal_bound is None or not math.isfinite(primal_bound):
-                obj = next(
-                    subproblem.component_data_objects(Objective, active=True), None
-                )
-                if obj is not None:
-                    obj_val = value(obj, exception=False)
-                    if obj_val is not None and math.isfinite(obj_val):
-                        primal_bound = float(obj_val)
+            has_finite_bound = (
+                isinstance(primal_bound, numbers.Real)
+                and not isinstance(primal_bound, bool)
+                and math.isfinite(primal_bound)
+            )
+            if not has_finite_bound:
+                primal_bound = None
+                # Only evaluate the active objective directly on converged
+                # optimal terminations (e.g., legacy direct IPOPT leaves
+                # problem bounds unset). Limit/non-optimal exits with missing
+                # or non-finite bounds may not have loaded a feasible solution.
+                if term_cond in optimal_conditions:
+                    obj = next(
+                        subproblem.component_data_objects(Objective, active=True), None
+                    )
+                    if obj is not None:
+                        obj_val = value(obj, exception=False)
+                        if (
+                            isinstance(obj_val, numbers.Real)
+                            and not isinstance(obj_val, bool)
+                            and math.isfinite(obj_val)
+                        ):
+                            primal_bound = float(obj_val)
             primal_improved = self._update_bounds_after_solve(
                 search_type,
                 primal=primal_bound,
