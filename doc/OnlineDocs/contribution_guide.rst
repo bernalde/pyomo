@@ -54,6 +54,21 @@ determine correct configuration, so if you are running ``black``
 indirectly (for example, using an IDE integration), please ensure you
 are not overriding the project-level configuration set in that file.
 
+Online Pyomo documentation is generated using `Sphinx
+<https://www.sphinx-doc.org/en/master/>`_ with the ``napoleon``
+extension enabled. For API documentation we use one of these
+`supported styles for docstrings
+<https://www.sphinx-doc.org/en/master/usage/extensions/napoleon.html>`_,
+but we prefer the NumPy standard. Whichever you choose, we require
+compliant docstrings for:
+
+    * Modules
+    * Public and Private Classes
+    * Public and Private Functions
+
+We also encourage you to include examples, especially for new features
+and contributions to ``pyomo.contrib``.
+
 Optional Pre-commit Hooks
 *************************
 
@@ -102,21 +117,6 @@ rewritten. After creating the file, install and enable the hooks with:
 
 To run the configured hooks manually on all files without committing,
 use ``pre-commit run --all-files``.
-
-Online Pyomo documentation is generated using `Sphinx
-<https://www.sphinx-doc.org/en/master/>`_ with the ``napoleon``
-extension enabled. For API documentation we use one of these
-`supported styles for docstrings
-<https://www.sphinx-doc.org/en/master/usage/extensions/napoleon.html>`_,
-but we prefer the NumPy standard. Whichever you choose, we require
-compliant docstrings for:
-
-    * Modules
-    * Public and Private Classes
-    * Public and Private Functions
-
-We also encourage you to include examples, especially for new features
-and contributions to ``pyomo.contrib``.
 
 Testing
 +++++++
