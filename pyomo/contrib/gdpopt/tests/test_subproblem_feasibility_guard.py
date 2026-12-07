@@ -16,12 +16,14 @@ from pyomo.contrib.gdpopt.ric import GDP_RIC_Solver
 from pyomo.contrib.gdpopt.solve_subproblem import process_nonlinear_problem_results
 from pyomo.contrib.gdpopt.util import is_feasible
 from pyomo.environ import (
+    Binary,
     ConcreteModel,
     Constraint,
     Objective,
     SolverFactory,
     TransformationFactory,
     Var,
+    maximize,
     minimize,
     value,
 )
@@ -29,9 +31,12 @@ from pyomo.gdp import Disjunct, Disjunction
 from pyomo.opt import SolverResults, SolverStatus, TerminationCondition as tc
 
 glpk_available = SolverFactory('glpk').available(exception_flag=False)
+ipopt_available = SolverFactory('ipopt').available(exception_flag=False)
 
 
-def _make_results(term_cond, *, status=SolverStatus.ok, upper_bound=None, msg=None):
+def _make_results(
+    term_cond, *, status=SolverStatus.ok, upper_bound=None, lower_bound=None, msg=None
+):
     res = SolverResults()
     res.solver.status = status
     res.solver.termination_condition = term_cond
@@ -39,6 +44,8 @@ def _make_results(term_cond, *, status=SolverStatus.ok, upper_bound=None, msg=No
         res.solver.message = msg
     if upper_bound is not None:
         res.problem.upper_bound = upper_bound
+    if lower_bound is not None:
+        res.problem.lower_bound = lower_bound
     return res
 
 
@@ -127,13 +134,56 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
 
         # Relative bound scaling accommodates interior-point bound relaxation
         # (e.g., IPOPT bound_relax_factor=1e-8 on ub=2 -> 2 + 1.9e-8), while
-        # still rejecting genuine bound violations
+        # still rejecting genuine bound violations (both positive and negative bounds)
         m3 = ConcreteModel()
-        m3.x = Var(bounds=(0, 2.0), initialize=2.0 + 1.9e-8)
+        m3.x = Var(bounds=(-2.0, 2.0), initialize=2.0 + 1.9e-8)
         m3.c = Constraint(expr=m3.x <= 2.0 + 1e-7)
         self.assertTrue(is_feasible(m3, config))
         m3.x.set_value(2.0 + 1e-6)
         self.assertFalse(is_feasible(m3, config))
+        m3.x.set_value(-2.0 - 1.9e-8)
+        self.assertTrue(is_feasible(m3, config))
+        m3.x.set_value(-2.0 - 1e-6)
+        self.assertFalse(is_feasible(m3, config))
+
+        # Non-finite values (NaN / Inf), ZeroDivisionError, uninitialized
+        # active-objective vars, and fractional integer/binary vars -> False
+        m_nan = ConcreteModel()
+        m_nan.x = Var(bounds=(0, 10), initialize=float('nan'))
+        m_nan.c = Constraint(expr=m_nan.x == 5.0)
+        self.assertFalse(is_feasible(m_nan, config))
+
+        m_inf = ConcreteModel()
+        m_inf.x = Var(initialize=float('inf'))
+        m_inf.c = Constraint(expr=m_inf.x >= 0.0)
+        self.assertFalse(is_feasible(m_inf, config))
+
+        m_div0 = ConcreteModel()
+        m_div0.x = Var(bounds=(0, 10), initialize=0.0)
+        m_div0.c = Constraint(expr=1.0 / m_div0.x <= 5.0)
+        self.assertFalse(is_feasible(m_div0, config))
+
+        m_obj = ConcreteModel()
+        m_obj.x = Var(bounds=(0, 10), initialize=5.0)
+        m_obj.y = Var(bounds=(0, 10))  # uninitialized, only in Objective
+        m_obj.c = Constraint(expr=m_obj.x == 5.0)
+        m_obj.obj = Objective(expr=m_obj.x + m_obj.y)
+        self.assertFalse(is_feasible(m_obj, config))
+
+        m_bin = ConcreteModel()
+        m_bin.b = Var(domain=Binary, initialize=0.5)
+        self.assertFalse(is_feasible(m_bin, config))
+        m_bin.b.set_value(1.0)
+        self.assertTrue(is_feasible(m_bin, config))
+
+        # Exact zero-tolerance boundary check (> vs >=)
+        zero_cfg = GDP_RIC_Solver.CONFIG()
+        zero_cfg.constraint_tolerance = 0.0
+        zero_cfg.variable_tolerance = 0.0
+        m_zero = ConcreteModel()
+        m_zero.x = Var(bounds=(0.0, 5.0), initialize=5.0)
+        m_zero.c = Constraint(expr=m_zero.x == 5.0)
+        self.assertTrue(is_feasible(m_zero, zero_cfg))
 
     def test_process_nonlinear_problem_results_degraded_and_limit_checks(self):
         m = ConcreteModel()
@@ -141,12 +191,25 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
         m.c = Constraint(expr=m.x == 5.0)
         config = GDP_RIC_Solver.CONFIG()
 
+        # Clean optimal/ok exit passes through without re-checking tolerances
+        self.assertIs(
+            process_nonlinear_problem_results(
+                _make_results(
+                    tc.optimal, status=SolverStatus.ok, msg='Optimal Solution Found'
+                ),
+                m,
+                'NLP',
+                config,
+            ),
+            tc.optimal,
+        )
+
         # Infeasible point (violation 1e-2 >> constraint_tolerance=1e-6) must
         # return tc.noSolution for:
         #  - square-problem restoration exits reported as optimal/ok
-        #  - warning-status optimal exits (e.g., AMPL 100..199 "Solved to Acceptable Level")
-        #  - tc.feasible
-        #  - tc.maxIterations (previously returned boolean False) & tc.maxTimeLimit
+        #  - IPOPT "Solved To Acceptable Level." (ASL id=1 -> optimal/ok!)
+        #  - warning-status optimal/locallyOptimal/globallyOptimal exits
+        #  - tc.feasible, tc.maxIterations, tc.maxTimeLimit, tc.maxEvaluations
         cases = [
             _make_results(
                 tc.optimal,
@@ -155,12 +218,24 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
             ),
             _make_results(
                 tc.optimal,
-                status=SolverStatus.warning,
+                status=SolverStatus.ok,
                 msg='Ipopt 3.14.16: Solved To Acceptable Level.',
+            ),
+            _make_results(
+                tc.optimal, status=SolverStatus.warning, msg='Solver warning exit'
+            ),
+            _make_results(
+                tc.locallyOptimal, status=SolverStatus.warning, msg='Local warning exit'
+            ),
+            _make_results(
+                tc.globallyOptimal,
+                status=SolverStatus.warning,
+                msg='Global warning exit',
             ),
             _make_results(tc.feasible),
             _make_results(tc.maxIterations),
             _make_results(tc.maxTimeLimit),
+            _make_results(tc.maxEvaluations),
         ]
         for res in cases:
             out = process_nonlinear_problem_results(res, m, 'NLP', config)
@@ -173,6 +248,19 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
                 _make_results(
                     tc.optimal,
                     msg='Ipopt 3.14.16: Found feasible point for square problem.',
+                ),
+                m,
+                'NLP',
+                config,
+            ),
+            tc.optimal,
+        )
+        self.assertIs(
+            process_nonlinear_problem_results(
+                _make_results(
+                    tc.optimal,
+                    status=SolverStatus.ok,
+                    msg='Ipopt 3.14.16: Solved To Acceptable Level.',
                 ),
                 m,
                 'NLP',
@@ -204,6 +292,68 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
             ),
             tc.feasible,
         )
+        self.assertIs(
+            process_nonlinear_problem_results(
+                _make_results(tc.maxEvaluations), m, 'NLP', config
+            ),
+            tc.feasible,
+        )
+
+    @unittest.skipUnless(ipopt_available, 'Ipopt not available')
+    def test_live_ipopt_acceptable_level_infeasible_rejected(self):
+        m = ConcreteModel()
+        m.x = Var(bounds=(0, 5), initialize=1.0)
+        m.y = Var(bounds=(0, 5), initialize=1.0)
+        m.c1 = Constraint(expr=m.x**2 + m.y**2 <= 2.0)
+        m.c2 = Constraint(expr=m.x + m.y >= 2.005)
+        m.obj = Objective(expr=m.x + m.y)
+        res = SolverFactory('ipopt').solve(m)
+        config = GDP_RIC_Solver.CONFIG()
+        out = process_nonlinear_problem_results(res, m, 'NLP', config)
+        self.assertIn(out, (tc.noSolution, tc.infeasible))
+
+    def test_enumerate_ignores_stale_var_on_deactivated_disjunct(self):
+        solver_name = '_gdpopt_test_stale_deactivated_disjunct_solver'
+
+        class _StaleDisjunctSolver:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, t, v, tb):
+                pass
+
+            def available(self, exception_flag=True):
+                return True
+
+            def solve(self, model, **kwds):
+                if model.d1.active:
+                    model.d1.z1.set_value(-5.0)
+                    model.x.set_value(1.0)
+                    return _make_results(tc.maxIterations)
+                model.x.set_value(5.0)
+                model.d2.z2.set_value(5.0)
+                return _make_results(tc.feasible)
+
+        SolverFactory.register(solver_name)(_StaleDisjunctSolver)
+        try:
+            m = ConcreteModel()
+            m.x = Var(bounds=(0, 10), initialize=1.0)
+            m.d1 = Disjunct()
+            m.d1.z1 = Var(bounds=(0, 10))
+            m.d1.c = Constraint(expr=m.d1.z1**2 == m.x**2)
+            m.d2 = Disjunct()
+            m.d2.z2 = Var(bounds=(0, 10))
+            m.d2.c = Constraint(expr=m.d2.z2**2 == m.x**2)
+            m.disj = Disjunction(expr=[m.d1, m.d2])
+            m.obj = Objective(expr=m.x, sense=minimize)
+
+            res = SolverFactory('gdpopt.enumerate').solve(m, nlp_solver=solver_name)
+        finally:
+            SolverFactory.unregister(solver_name)
+
+        self.assertEqual(res.solver.termination_condition, tc.optimal)
+        self.assertAlmostEqual(value(m.x), 5.0, places=6)
+        self.assertAlmostEqual(value(m.d2.indicator_var), 1.0)
 
     def test_enumerate_preserves_valid_incumbent_when_solver_reports_infeasible_optimal(
         self,
@@ -264,9 +414,15 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
             ),
             _make_results(
                 tc.optimal,
-                status=SolverStatus.warning,
+                status=SolverStatus.ok,
                 upper_bound=1.5,
                 msg='Ipopt 3.14.16: Solved To Acceptable Level.',
+            ),
+            _make_results(
+                tc.optimal,
+                status=SolverStatus.warning,
+                upper_bound=1.5,
+                msg='Solver warning exit',
             ),
             _make_results(tc.feasible, upper_bound=1.5),
             _make_results(tc.maxIterations, upper_bound=1.5),
@@ -290,6 +446,48 @@ class TestGDPoptSubproblemFeasibilityGuard(unittest.TestCase):
         self.assertTrue(improved)
         self.assertAlmostEqual(solver.UB, 5.0)
         self.assertEqual(len(incumbent_updates), 1)
+
+        # Maximize sense: rejects infeasible acceptable-level exit, accepts feasible
+        sub_max = ConcreteModel()
+        sub_max.x = Var(bounds=(0, 10), initialize=9.5)
+        sub_max.c = Constraint(expr=sub_max.x <= 5.0)
+        sub_max.obj = Objective(expr=sub_max.x, sense=maximize)
+        solver_max = GDP_LDSDA_Solver()
+        config_max = solver_max.CONFIG()
+        solver_max.timing = Bunch(main_timer_start_time=0.0)
+        solver_max.iteration = 1
+        solver_max.log_formatter = solver.log_formatter
+        solver_max.LB = 2.0
+        solver_max.UB = float('inf')
+        solver_max.pyomo_results = SolverResults()
+        solver_max.pyomo_results.problem.sense = maximize
+        solver_max.original_util_block = SimpleNamespace(name='_gdpopt_util')
+        max_updates = []
+        solver_max.update_incumbent = max_updates.append
+
+        res_bad_max = _make_results(
+            tc.optimal,
+            status=SolverStatus.ok,
+            lower_bound=9.5,
+            msg='Ipopt 3.14.16: Solved To Acceptable Level.',
+        )
+        self.assertFalse(
+            solver_max._handle_subproblem_result(
+                res_bad_max, sub_max, (1,), config_max, SearchPhase.NEIGHBOR
+            )
+        )
+        self.assertEqual(solver_max.LB, 2.0)
+        self.assertEqual(len(max_updates), 0)
+
+        sub_max.x.set_value(5.0)
+        res_good_max = _make_results(tc.maxEvaluations, lower_bound=5.0)
+        self.assertTrue(
+            solver_max._handle_subproblem_result(
+                res_good_max, sub_max, (1,), config_max, SearchPhase.NEIGHBOR
+            )
+        )
+        self.assertAlmostEqual(solver_max.LB, 5.0)
+        self.assertEqual(len(max_updates), 1)
 
 
 if __name__ == '__main__':

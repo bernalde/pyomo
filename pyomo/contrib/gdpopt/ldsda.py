@@ -31,7 +31,10 @@ from pyomo.contrib.gdpopt.config_options import (
     _add_nlp_solve_configs,
 )
 from pyomo.contrib.gdpopt.nlp_initialization import restore_vars_to_original_values
-from pyomo.contrib.gdpopt.solve_subproblem import _subproblem_requires_feasibility_check
+from pyomo.contrib.gdpopt.solve_subproblem import (
+    _normalize_solver_message,
+    _subproblem_requires_feasibility_check,
+)
 from pyomo.contrib.gdpopt.util import (
     SuppressInfeasibleWarning,
     get_main_elapsed_time,
@@ -609,7 +612,7 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
                     % (
                         term_cond,
                         getattr(subproblem_result.solver, 'status', None),
-                        getattr(subproblem_result.solver, 'message', None),
+                        _normalize_solver_message(subproblem_result),
                         config.constraint_tolerance,
                         config.variable_tolerance,
                     )
