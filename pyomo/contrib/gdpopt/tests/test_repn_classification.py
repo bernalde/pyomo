@@ -354,15 +354,15 @@ class TestGDPoptRepnClassification(unittest.TestCase):
         from pyomo.contrib.gdpopt.branch_and_bound import GDP_LBB_Solver
 
         m = pyo.ConcreteModel()
-        m.x = pyo.Var(bounds=(0, 10), initialize=3.0)
+        m.x = pyo.Var(bounds=(0, 10), initialize=5.0)
         m.p0 = pyo.Param(initialize=0.0, mutable=True)
         _add_mutable_crf(m)
         m.d1 = Disjunct()
         m.d2 = Disjunct()
         m.d1.c_affine = pyo.Constraint(expr=m.x / m.crf >= 4 / m.crf)
-        m.d1.c_bare_zero_quad = pyo.Constraint(expr=m.p0 * m.x**2 <= 1)
+        m.d1.c_nonlin = pyo.Constraint(expr=(m.x - 4.5) ** 2 <= 1)
         m.d2.c_affine = pyo.Constraint(expr=m.x / m.crf >= 5 / m.crf)
-        m.d2.c_nonlin = pyo.Constraint(expr=(m.x - 6) ** 2 <= 1)
+        m.d2.c_bare_zero_quad = pyo.Constraint(expr=m.p0 * m.x**2 <= 1)
         m.disj = Disjunction(expr=[m.d1, m.d2])
         m.obj = pyo.Objective(expr=m.x / m.crf)
 
@@ -372,11 +372,12 @@ class TestGDPoptRepnClassification(unittest.TestCase):
             def _prescreen_node(self, node_data, node_model, config):
                 if node_data.node_count == 0:
                     util = node_model.component(self.original_util_block.name)
-                    root_state['c_affine_active'] = node_model.d1.c_affine.active
+                    root_state['d1_affine_active'] = node_model.d1.c_affine.active
+                    root_state['d2_affine_active'] = node_model.d2.c_affine.active
+                    root_state['c_nonlin_active'] = node_model.d1.c_nonlin.active
                     root_state['c_bare_zero_quad_active'] = (
-                        node_model.d1.c_bare_zero_quad.active
+                        node_model.d2.c_bare_zero_quad.active
                     )
-                    root_state['c_nonlin_active'] = node_model.d2.c_nonlin.active
                     root_state['d1_deactivated'] = [
                         c.local_name
                         for c in util.disjunct_to_nonlinear_constraints.get(
@@ -400,11 +401,12 @@ class TestGDPoptRepnClassification(unittest.TestCase):
         solver = _InspectingLBB()
         result = solver.solve(m, minlp_solver='glpk', relaxed_nlp_solver='ipopt')
         self.assertIn(result.solver.termination_condition, {tc.optimal, tc.feasible})
-        self.assertTrue(root_state['c_affine_active'])
-        self.assertFalse(root_state['c_bare_zero_quad_active'])
+        self.assertTrue(root_state['d1_affine_active'])
+        self.assertTrue(root_state['d2_affine_active'])
         self.assertFalse(root_state['c_nonlin_active'])
-        self.assertEqual(root_state['d1_deactivated'], ['c_bare_zero_quad'])
-        self.assertEqual(root_state['d2_deactivated'], ['c_nonlin'])
+        self.assertFalse(root_state['c_bare_zero_quad_active'])
+        self.assertEqual(root_state['d1_deactivated'], ['c_nonlin'])
+        self.assertEqual(root_state['d2_deactivated'], ['c_bare_zero_quad'])
         self.assertAlmostEqual(root_state['root_lb'], 4.0 / pyo.value(m.crf), places=4)
         self.assertAlmostEqual(pyo.value(m.x), 4.0, places=4)
         self.assertTrue(pyo.value(m.d1.indicator_var))
