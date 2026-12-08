@@ -10,7 +10,8 @@
 
 from contextlib import contextmanager
 import logging
-from math import fabs
+from math import fabs, isfinite
+from numbers import Real
 import sys
 
 from pyomo.common import timing
@@ -32,7 +33,8 @@ from pyomo.core import (
 from pyomo.core.expr.numvalue import native_types
 from pyomo.gdp import Disjunct, Disjunction
 from pyomo.gdp.util import _parent_disjunct
-from pyomo.opt import SolverFactory
+from pyomo.opt import SolverFactory, SolverStatus
+from pyomo.opt import TerminationCondition as tc
 
 
 class _DoNothing:
@@ -104,6 +106,31 @@ def solve_continuous_problem(m, config):
             "Using LP solver %s to solve." % config.mip_solver
         )
         results = SolverFactory(config.mip_solver).solve(m, **config.mip_solver_args)
+        if (
+            results.solver.termination_condition == tc.optimal
+            and results.solver.status == SolverStatus.ok
+        ):
+            # Strong LP duality guarantees identical primal and dual bounds at
+            # optimality; some LP interfaces (e.g., GAMS LP solves with CPLEX
+            # or HiGHS) leave OBJEST as NaN or 0.0.
+            if obj.sense == minimize:
+                primal = results.problem.upper_bound
+                if (
+                    isinstance(primal, Real)
+                    and not isinstance(primal, bool)
+                    and isfinite(primal)
+                    and results.problem.lower_bound != primal
+                ):
+                    results.problem.lower_bound = primal
+            else:
+                primal = results.problem.lower_bound
+                if (
+                    isinstance(primal, Real)
+                    and not isinstance(primal, bool)
+                    and isfinite(primal)
+                    and results.problem.upper_bound != primal
+                ):
+                    results.problem.upper_bound = primal
         return results
 
 
