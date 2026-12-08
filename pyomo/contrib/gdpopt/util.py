@@ -87,9 +87,35 @@ class SuppressInfeasibleWarning:
         logger.removeFilter(self.warning_filter)
 
 
+class _GDPoptLinearRepnVisitor(LinearRepnVisitor):
+    """LinearRepnVisitor that preserves zero-multiplied nonlinear/invalid terms.
+
+    ``LinearRepnVisitor.finalizeResult`` clears the representation to an empty
+    ``LinearRepn`` whenever the top-level multiplier evaluates to zero.  For
+    GDPopt linearity classification, however, bare expressions such as
+    ``p0 * x**2`` or ``0 * (log(z0) + x)`` are still rejected by linear
+    writers (or become nonlinear sums once ``gdp.bigm`` adds indicator terms),
+    so we preserve ``nonlinear`` and ``InvalidNumber`` entries rather than
+    discarding them.
+    """
+
+    def finalizeResult(self, result):
+        ans = result[1]
+        if ans.__class__ is self.Result:
+            mult_flag = ans.multiplier_flag(ans.multiplier)
+            if not mult_flag and (
+                ans.nonlinear is not None
+                or ans.multiplier.__class__ is InvalidNumber
+                or ans.constant.__class__ is InvalidNumber
+                or any(coef.__class__ is InvalidNumber for coef in ans.linear.values())
+            ):
+                return ans
+        return super().finalizeResult(result)
+
+
 def create_linear_repn_visitor():
     """Create a LinearRepnVisitor with a fresh subexpression cache."""
-    return LinearRepnVisitor(
+    return _GDPoptLinearRepnVisitor(
         subexpression_cache={},
         var_recorder=OrderedVarRecorder({}, {}, SortComponents.unsorted),
     )
@@ -107,7 +133,11 @@ def is_linear_expression(expr, visitor=None):
     if visitor is None:
         visitor = create_linear_repn_visitor()
     repn = visitor.walk_expression(expr)
-    if repn.nonlinear is not None or repn.constant.__class__ is InvalidNumber:
+    if (
+        repn.nonlinear is not None
+        or repn.multiplier.__class__ is InvalidNumber
+        or repn.constant.__class__ is InvalidNumber
+    ):
         return False
     if repn.linear and any(
         coef.__class__ is InvalidNumber for coef in repn.linear.values()
