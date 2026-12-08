@@ -354,17 +354,21 @@ class TestGDPoptRepnClassification(unittest.TestCase):
         from pyomo.contrib.gdpopt.branch_and_bound import GDP_LBB_Solver
 
         m = pyo.ConcreteModel()
+        # Use two continuous variables so leaf subproblems remain non-square
+        # (n_vars > 1) alongside gdp.bigm's fixed XOR equality constraint on
+        # Ipopt 3.13.
         m.x = pyo.Var(bounds=(0, 10), initialize=5.0)
+        m.y = pyo.Var(bounds=(0, 10), initialize=0.5)
         m.p0 = pyo.Param(initialize=0.0, mutable=True)
         _add_mutable_crf(m)
         m.d1 = Disjunct()
         m.d2 = Disjunct()
         m.d1.c_affine = pyo.Constraint(expr=m.x / m.crf >= 4 / m.crf)
-        m.d1.c_nonlin = pyo.Constraint(expr=(m.x - 4.5) ** 2 <= 1)
+        m.d1.c_nonlin = pyo.Constraint(expr=(m.x - 4.5) ** 2 + m.y**2 <= 1)
         m.d2.c_affine = pyo.Constraint(expr=m.x / m.crf >= 5 / m.crf)
         m.d2.c_bare_zero_quad = pyo.Constraint(expr=m.p0 * m.x**2 <= 1)
         m.disj = Disjunction(expr=[m.d1, m.d2])
-        m.obj = pyo.Objective(expr=m.x / m.crf)
+        m.obj = pyo.Objective(expr=(m.x + m.y) / m.crf)
 
         root_state = {}
 
