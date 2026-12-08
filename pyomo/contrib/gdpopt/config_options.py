@@ -432,16 +432,14 @@ def _add_BB_configs(CONFIG):
     )
 
 
-def _add_mip_solver_configs(CONFIG):
-    CONFIG.declare(
-        "mip_solver",
-        ConfigValue(
-            default="gurobi",
-            description="""
+def _add_mip_solver_configs(CONFIG, default_solver="gurobi", description=None):
+    if description is None:
+        description = """
             Mixed-integer linear solver to use. Note that no persistent solvers
             other than the auto-persistent solvers in the APPSI package are
-            supported.""",
-        ),
+            supported."""
+    CONFIG.declare(
+        "mip_solver", ConfigValue(default=default_solver, description=description)
     )
     CONFIG.declare(
         "mip_solver_args",

@@ -9,6 +9,7 @@
 
 from collections import namedtuple
 from heapq import heappush, heappop
+import math
 
 
 from pyomo.common.collections import ComponentMap
@@ -43,9 +44,11 @@ from pyomo.contrib.gdpopt.util import (
     get_main_elapsed_time,
 )
 from pyomo.contrib.satsolver.satsolver import satisfiable
-from pyomo.core import minimize, Suffix, Constraint, TransformationFactory
+from pyomo.core import minimize, Suffix, Constraint, Objective, TransformationFactory
 from pyomo.opt import SolverFactory, SolverStatus
 from pyomo.opt import TerminationCondition as tc
+from pyomo.repn.linear import LinearRepnVisitor
+from pyomo.repn.util import InvalidNumber
 
 _linear_degrees = {1, 0}
 
@@ -79,7 +82,17 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
     """
 
     CONFIG = _GDPoptAlgorithm.CONFIG()
-    _add_mip_solver_configs(CONFIG)
+    _add_mip_solver_configs(
+        CONFIG,
+        default_solver=None,
+        description="""
+            Mixed-integer linear solver to use for linear transformed LBB node
+            subproblems (taking precedence over relaxed_nlp_solver,
+            minlp_solver, and local_minlp_solver). If unset, LBB preserves
+            existing dispatch to relaxed_nlp_solver or the mixed-integer
+            nonlinear node solver. Note that no persistent solvers other than
+            the auto-persistent solvers in the APPSI package are supported.""",
+    )
     _add_nlp_solver_configs(CONFIG, default_solver='ipopt')
     CONFIG.declare(
         "relaxed_nlp_solver",
@@ -438,10 +451,42 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
         )
         return new_node_data
 
+    def _is_linear_subproblem(self, subproblem):
+        """Return True if all active objectives and constraints are linear."""
+        visitor = LinearRepnVisitor({})
+
+        def _is_linear_expr(expr):
+            repn = visitor.walk_expression(expr)
+            if repn.nonlinear is not None or repn.constant.__class__ is InvalidNumber:
+                return False
+            if repn.linear and any(
+                c.__class__ is InvalidNumber for c in repn.linear.values()
+            ):
+                return False
+            return True
+
+        for obj in subproblem.component_data_objects(
+            Objective, active=True, descend_into=True
+        ):
+            if not _is_linear_expr(obj.expr):
+                return False
+        for constr in subproblem.component_data_objects(
+            Constraint, active=True, descend_into=True
+        ):
+            if not _is_linear_expr(constr.body):
+                return False
+        return True
+
     def _get_rnGDP_subproblem_solver(
         self, subproblem, config, discrete_solver, discrete_solver_args
     ):
-        """Choose the node solver based on the remaining discrete variables."""
+        """Choose the node solver based on linearity and remaining discrete variables."""
+        if config.mip_solver is not None and self._is_linear_subproblem(subproblem):
+            config.logger.debug(
+                "Transformed node subproblem is linear. "
+                "Solving with MIP solver %s." % config.mip_solver
+            )
+            return config.mip_solver, dict(config.mip_solver_args)
         unfixed_discrete_vars = detect_unfixed_discrete_vars(subproblem)
         if len(unfixed_discrete_vars) == 0:
             if config.relaxed_nlp_solver is not None:
@@ -508,6 +553,17 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
                 if not obj_sense_correction
                 else -result.problem.lower_bound
             )
+            if (
+                ub is not None
+                and math.isfinite(ub)
+                and lb != ub
+                and len(detect_unfixed_discrete_vars(subproblem)) == 0
+                and self._is_linear_subproblem(subproblem)
+            ):
+                # Strong LP duality guarantees identical primal and dual bounds
+                # at optimality; some LP interfaces (e.g., GAMS LP solves with
+                # CPLEX or HiGHS) leave OBJEST as NaN or 0.0.
+                lb = ub
             copy_var_list_values(
                 from_list=subprob_utils.algebraic_variable_list,
                 to_list=model_utils.algebraic_variable_list,
