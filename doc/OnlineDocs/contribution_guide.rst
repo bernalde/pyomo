@@ -69,6 +69,55 @@ compliant docstrings for:
 We also encourage you to include examples, especially for new features
 and contributions to ``pyomo.contrib``.
 
+Optional Pre-commit Hooks
+*************************
+
+If you would like ``black`` and ``typos`` to run automatically before
+each commit, you can create a local ``.pre-commit-config.yaml`` file in
+the repository root and install `pre-commit <https://pre-commit.com/>`_.
+
+A sample configuration is shown below:
+
+.. code-block:: yaml
+
+   # Replace the example rev values below with current release tags.
+   repos:
+     - repo: https://github.com/psf/black-pre-commit-mirror
+       rev: "<current black release tag>"
+       hooks:
+         - id: black
+           # Match the exclusions in pyproject.toml (black ignores extend-exclude
+           # when explicit file paths are passed by pre-commit).
+           exclude: |
+             (?x)^(
+               examples/pyomobook/python-ch/BadIndent\.py|
+               pyomo/tpl/.*|
+               pyomo/dataportal/_parse_table_datacmds\.py
+             )$
+
+     - repo: https://github.com/crate-ci/typos
+       rev: "<current typos release tag>"
+       hooks:
+         - id: typos
+           # Omit --write-changes so valid domain terms can be added to
+           # .github/workflows/typos.toml rather than silently rewritten.
+           args: ["--config", ".github/workflows/typos.toml", "--force-exclude"]
+
+The repository ``.gitignore`` ignores ``.pre-commit-config.yaml`` so you
+can keep this configuration locally without accidentally committing it.
+The ``typos`` hook above runs in check-only mode (without
+``--write-changes``) so domain-specific words flagged as typos can be
+added to ``.github/workflows/typos.toml`` rather than automatically
+rewritten. After creating the file, install and enable the hooks with:
+
+::
+
+   pip install pre-commit
+   pre-commit install
+
+To run the configured hooks manually on all files without committing,
+use ``pre-commit run --all-files``.
+
 Testing
 +++++++
 

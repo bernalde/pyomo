@@ -37,3 +37,6 @@ doc/OnlineDocs/**/*.spy
 *.out
 gurobi.log
 cplex.log
+
+# Local pre-commit configuration
+.pre-commit-config.yaml
