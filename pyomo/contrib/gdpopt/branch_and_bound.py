@@ -472,6 +472,17 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
             solver_args['add_options'] = list(solver_args.get('add_options', []))
             solver_args['add_options'].append('option reslim=%s;' % remaining)
 
+    def _deactivate_trivial_constraints(self, subproblem, config):
+        """Deactivate constant/trivial constraints (such as fixed XOR equalities)."""
+        tol = config.constraint_tolerance
+        TransformationFactory('contrib.deactivate_trivial_constraints').apply_to(
+            subproblem,
+            tmp=False,
+            ignore_infeasible=False,
+            tolerance=max(tol, 1e-13) if tol is not None else 1e-13,
+            return_trivial=[],
+        )
+
     def _solve_rnGDP_subproblem(self, model, config):
         subproblem = TransformationFactory('gdp.bigm').create_using(model)
         obj_sense_correction = self.objective_sense != minimize
@@ -481,6 +492,7 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
         with SuppressInfeasibleWarning():
             try:
                 fbbt(subproblem, integer_tol=config.integer_tolerance)
+                self._deactivate_trivial_constraints(subproblem, config)
             except InfeasibleConstraintException:
                 # copy variable values, even if errored
                 copy_var_list_values(
@@ -572,6 +584,10 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
         model_utils = model.component(self.original_util_block.name)
 
         with SuppressInfeasibleWarning():
+            try:
+                self._deactivate_trivial_constraints(subproblem, config)
+            except InfeasibleConstraintException:
+                return float('-inf'), float('inf')
             solver_name, solver_args = self._get_rnGDP_subproblem_solver(
                 subproblem,
                 config,
