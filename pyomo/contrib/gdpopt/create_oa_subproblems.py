@@ -20,7 +20,10 @@ from pyomo.common.collections import ComponentMap, ComponentSet
 from pyomo.common.modeling import unique_component_name
 from pyomo.contrib.gdpopt.discrete_problem_initialize import valid_init_strategies
 from pyomo.contrib.gdpopt.util import (
+    create_linear_repn_visitor,
     get_main_elapsed_time,
+    is_constraint_linear,
+    is_linear_expression,
     move_nonlinear_objective_to_constraints,
 )
 from pyomo.gdp.disjunct import Disjunct, Disjunction
@@ -63,6 +66,20 @@ def initialize_discrete_problem(util_block, subprob_util_block, config, solver):
     model and removes nonlinear constraints to create a MILP discrete problem.
     """
     config.logger.info("---Starting GDPopt initialization---")
+    # Classify and cache constraint linearity once on the original model before
+    # cloning so the ComponentMap keys remap automatically onto the discrete
+    # problem (avoiding repeated expression walks across initialization and OA
+    # / GLOA cut generation).
+    if not hasattr(util_block, 'constraint_is_linear'):
+        util_block.constraint_is_linear = ComponentMap()
+        visitor = create_linear_repn_visitor()
+        for c in util_block.parent_block().component_data_objects(
+            Constraint, active=True, descend_into=(Block, Disjunct)
+        ):
+            util_block.constraint_is_linear[c] = is_linear_expression(
+                c.body, visitor=visitor
+            )
+
     # clone the original model
     discrete = util_block.parent_block().clone()
     discrete.name = discrete.name + ": discrete problem"
@@ -72,10 +89,18 @@ def initialize_discrete_problem(util_block, subprob_util_block, config, solver):
     discrete_problem_util_block.no_good_disjunctions = Disjunction(Integers)
 
     # deactivate nonlinear constraints
+    discrete_visitor = None
     for c in discrete.component_data_objects(
         Constraint, active=True, descend_into=(Block, Disjunct)
     ):
-        if c.body.polynomial_degree() not in (1, 0):
+        if (
+            c not in discrete_problem_util_block.constraint_is_linear
+            and discrete_visitor is None
+        ):
+            discrete_visitor = create_linear_repn_visitor()
+        if not is_constraint_linear(
+            c, discrete_problem_util_block, visitor=discrete_visitor
+        ):
             c.deactivate()
 
     # Transform to a MILP

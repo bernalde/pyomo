@@ -19,7 +19,9 @@ from pyomo.contrib.gdpopt.solve_discrete_problem import (
 )
 from pyomo.contrib.gdpopt.util import (
     SuppressInfeasibleWarning,
+    create_linear_repn_visitor,
     is_feasible,
+    is_linear_expression,
     get_main_elapsed_time,
 )
 from pyomo.core import Constraint, TransformationFactory, Objective, Block
@@ -356,9 +358,17 @@ def call_appropriate_subproblem_solver(subprob_util_block, solver, config):
     config.call_before_subproblem_solve(solver, subprob, subprob_util_block)
 
     # Is the subproblem linear?
-    if not any(
-        constr.body.polynomial_degree() not in (1, 0)
-        for constr in subprob.component_data_objects(Constraint, active=True)
+    visitor = create_linear_repn_visitor()
+    if all(
+        is_linear_expression(obj.expr, visitor=visitor)
+        for obj in subprob.component_data_objects(
+            Objective, active=True, descend_into=True
+        )
+    ) and all(
+        is_linear_expression(constr.body, visitor=visitor)
+        for constr in subprob.component_data_objects(
+            Constraint, active=True, descend_into=True
+        )
     ):
         subprob_termination = solve_linear_subproblem(subprob, config, timing)
     else:

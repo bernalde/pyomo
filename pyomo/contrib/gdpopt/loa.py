@@ -28,6 +28,9 @@ from pyomo.contrib.gdpopt.cut_generation import add_no_good_cut
 from pyomo.contrib.gdpopt.oa_algorithm_utils import _OAAlgorithmMixIn
 from pyomo.contrib.gdpopt.solve_discrete_problem import solve_MILP_discrete_problem
 from pyomo.contrib.gdpopt.util import (
+    create_linear_repn_visitor,
+    is_constraint_linear,
+    is_linear_expression,
     time_code,
     _add_bigm_constraint_to_transformed_model,
 )
@@ -47,7 +50,6 @@ from pyomo.core.expr import differentiate
 from pyomo.core.expr.visitor import identify_variables
 from pyomo.gdp import Disjunct
 from pyomo.opt.base import SolverFactory
-from pyomo.repn import generate_standard_repn
 
 MAX_SYMBOLIC_DERIV_SIZE = 1000
 JacInfo = namedtuple('JacInfo', ['mode', 'vars', 'jac'])
@@ -210,12 +212,20 @@ class GDP_LOA_Solver(_GDPoptAlgorithm, _OAAlgorithmMixIn):
         counter = 0
         if not hasattr(discrete_problem_util_block, 'jacobians'):
             discrete_problem_util_block.jacobians = ComponentMap()
+        cache = getattr(discrete_problem_util_block, 'constraint_is_linear', None)
+        visitor = None
         for constr, subprob_constr in zip(
             discrete_problem_util_block.constraint_list,
             subproblem_util_block.constraint_list,
         ):
             dual_value = nlp.dual.get(subprob_constr, None)
-            if dual_value is None or generate_standard_repn(constr.body).is_linear():
+            if dual_value is None:
+                continue
+            if (cache is None or constr not in cache) and visitor is None:
+                visitor = create_linear_repn_visitor()
+            if is_constraint_linear(
+                constr, discrete_problem_util_block, visitor=visitor
+            ):
                 continue
 
             # Determine if the user pre-specified that OA cuts should not be
@@ -294,7 +304,7 @@ class GDP_LOA_Solver(_GDPoptAlgorithm, _OAAlgorithmMixIn):
             slack_var = discrete_prob_oa_utils.slacks.add()
             rhs = value(constr.lower) if constr.has_lb() else value(constr.upper)
             try:
-                new_oa_cut = (
+                cut_body = (
                     copysign(1, sign_adjust * dual_value)
                     * (
                         value(constr.body)
@@ -305,9 +315,9 @@ class GDP_LOA_Solver(_GDPoptAlgorithm, _OAAlgorithmMixIn):
                         )
                     )
                     - slack_var
-                    <= 0
                 )
-                assert new_oa_cut.polynomial_degree() in (1, 0)
+                assert is_linear_expression(cut_body)
+                new_oa_cut = cut_body <= 0
                 idx = len(oa_cuts)
                 oa_cuts[idx] = new_oa_cut
                 _add_bigm_constraint_to_transformed_model(m, oa_cuts[idx], oa_cuts)
