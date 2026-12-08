@@ -14,7 +14,7 @@ from math import fabs
 import sys
 
 from pyomo.common import timing
-from pyomo.common.collections import ComponentSet
+from pyomo.common.collections import ComponentMap, ComponentSet
 from pyomo.common.deprecation import deprecation_warning
 from pyomo.contrib.fbbt.fbbt import compute_bounds_on_expr
 from pyomo.contrib.mcpp.pyomo_mcpp import mcpp_available, McCormick
@@ -25,6 +25,7 @@ from pyomo.core import (
     Objective,
     Reals,
     Reference,
+    SortComponents,
     TransformationFactory,
     value,
     Var,
@@ -33,6 +34,8 @@ from pyomo.core.expr.numvalue import native_types
 from pyomo.gdp import Disjunct, Disjunction
 from pyomo.gdp.util import _parent_disjunct
 from pyomo.opt import SolverFactory
+from pyomo.repn.linear import LinearRepnVisitor
+from pyomo.repn.util import InvalidNumber, OrderedVarRecorder
 
 
 class _DoNothing:
@@ -84,14 +87,59 @@ class SuppressInfeasibleWarning:
         logger.removeFilter(self.warning_filter)
 
 
+def create_linear_repn_visitor():
+    """Create a LinearRepnVisitor with a fresh subexpression cache."""
+    return LinearRepnVisitor(
+        subexpression_cache={},
+        var_recorder=OrderedVarRecorder({}, {}, SortComponents.unsorted),
+    )
+
+
+def is_linear_expression(expr, visitor=None):
+    """Return True if ``expr`` is linear (degree 0 or 1) for linear writers.
+
+    Uses ``LinearRepnVisitor`` so affine expressions with mutable parameters
+    or fixed-condition ``Expr_if`` nodes are recognized as linear, while
+    expressions containing zero-multiplied or cancelled nonlinear terms
+    (rejected by linear writers such as the LP writer) and expressions that
+    yield ``InvalidNumber`` entries return False.
+    """
+    if visitor is None:
+        visitor = create_linear_repn_visitor()
+    repn = visitor.walk_expression(expr)
+    if repn.nonlinear is not None or repn.constant.__class__ is InvalidNumber:
+        return False
+    if repn.linear and any(
+        coef.__class__ is InvalidNumber for coef in repn.linear.values()
+    ):
+        return False
+    return True
+
+
+def is_constraint_linear(constr, util_block=None, visitor=None):
+    """Return True if ``constr.body`` is linear, caching results on ``util_block``."""
+    cache = (
+        getattr(util_block, 'constraint_is_linear', None)
+        if util_block is not None
+        else None
+    )
+    if cache is not None and constr in cache:
+        return cache[constr]
+    result = is_linear_expression(constr.body, visitor=visitor)
+    if cache is not None:
+        cache[constr] = result
+    return result
+
+
 def solve_continuous_problem(m, config):
     logger = config.logger
     logger.info('Problem has no discrete decisions.')
     obj = next(m.component_data_objects(Objective, active=True))
+    visitor = create_linear_repn_visitor()
     if any(
-        c.body.polynomial_degree() not in (1, 0)
+        not is_linear_expression(c.body, visitor=visitor)
         for c in m.component_data_objects(Constraint, active=True, descend_into=Block)
-    ) or obj.polynomial_degree() not in (1, 0):
+    ) or not is_linear_expression(obj.expr, visitor=visitor):
         logger.info(
             "Your model is an NLP (nonlinear program). "
             "Using NLP solver %s to solve." % config.nlp_solver
@@ -112,7 +160,7 @@ def move_nonlinear_objective_to_constraints(util_block, logger):
     discrete_obj = next(
         m.component_data_objects(Objective, descend_into=True, active=True)
     )
-    if discrete_obj.polynomial_degree() in (1, 0):
+    if is_linear_expression(discrete_obj.expr):
         # Nothing to move
         return None
 
@@ -150,6 +198,8 @@ def move_nonlinear_objective_to_constraints(util_block, logger):
     util_block.algebraic_variable_list.append(util_block.objective_value)
     if hasattr(util_block, 'constraint_list'):
         util_block.constraint_list.append(util_block.objective_constr)
+    if hasattr(util_block, 'constraint_is_linear'):
+        util_block.constraint_is_linear[util_block.objective_constr] = False
     # If we moved the objective, return the original in case we want to
     # restore it later
     return discrete_obj

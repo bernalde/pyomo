@@ -18,7 +18,11 @@ from pyomo.common.collections import ComponentMap
 
 from pyomo.contrib.gdpopt.cut_generation import add_no_good_cut
 from pyomo.contrib.gdpopt.solve_discrete_problem import solve_MILP_discrete_problem
-from pyomo.contrib.gdpopt.util import _DoNothing
+from pyomo.contrib.gdpopt.util import (
+    _DoNothing,
+    create_linear_repn_visitor,
+    is_constraint_linear,
+)
 from pyomo.core import Block, Constraint, Objective, Var, maximize, value
 from pyomo.gdp import Disjunct
 from pyomo.opt import TerminationCondition as tc
@@ -287,15 +291,20 @@ def init_set_covering(
 
     # List of True/False if the corresponding disjunct in
     # disjunct_list still needs to be covered by the initialization
-    disjunct_needs_cover = list(
-        any(
-            constr.body.polynomial_degree() not in (0, 1)
-            for constr in disj.component_data_objects(
-                ctype=Constraint, active=True, descend_into=True
-            )
-        )
-        for disj in util_block.disjunct_list
-    )
+    visitor = None
+    cache = getattr(util_block, 'constraint_is_linear', None)
+    disjunct_needs_cover = []
+    for disj in util_block.disjunct_list:
+        needs_cover = False
+        for constr in disj.component_data_objects(
+            ctype=Constraint, active=True, descend_into=True
+        ):
+            if (cache is None or constr not in cache) and visitor is None:
+                visitor = create_linear_repn_visitor()
+            if not is_constraint_linear(constr, util_block, visitor=visitor):
+                needs_cover = True
+                break
+        disjunct_needs_cover.append(needs_cover)
     subprob = subprob_util_block.parent_block()
 
     # We borrow the discrete problem to be the set covering MIP. This is only a

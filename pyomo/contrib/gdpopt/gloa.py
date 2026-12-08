@@ -27,6 +27,8 @@ from pyomo.contrib.gdpopt.oa_algorithm_utils import _OAAlgorithmMixIn
 from pyomo.contrib.gdpopt.solve_discrete_problem import solve_MILP_discrete_problem
 from pyomo.contrib.gdpopt.util import (
     _add_bigm_constraint_to_transformed_model,
+    create_linear_repn_visitor,
+    is_constraint_linear,
     time_code,
 )
 from pyomo.contrib.mcpp.pyomo_mcpp import McCormick as mc, MCPP_Error
@@ -148,12 +150,18 @@ class GDP_GLOA_Solver(_GDPoptAlgorithm, _OAAlgorithmMixIn):
             if val is not None and not discrete_var.fixed:
                 discrete_var.set_value(val, skip_validation=True)
 
+        cache = getattr(discrete_problem_util_block, 'constraint_is_linear', None)
+        visitor = None
         for constr in self._get_active_untransformed_constraints(
             discrete_problem_util_block, config
         ):
             disjunctive_var_bounds = disjunctive_bounds(constr.parent_block())
 
-            if constr.body.polynomial_degree() in (1, 0):
+            if (cache is None or constr not in cache) and visitor is None:
+                visitor = create_linear_repn_visitor()
+            if is_constraint_linear(
+                constr, discrete_problem_util_block, visitor=visitor
+            ):
                 continue
 
             vars_in_constr = list(identify_variables(constr.body))
