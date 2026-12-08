@@ -13,6 +13,7 @@ from io import StringIO
 import logging
 from math import fabs
 from os.path import abspath, dirname, join, normpath
+import re
 
 import pyomo.common.unittest as unittest
 
@@ -599,9 +600,13 @@ class TestGDPoptLBBTrivialConstraints(unittest.TestCase):
                 self.assertAlmostEqual(value(m.x), 3.5, places=4)
                 self.assertTrue(value(m.d1.indicator_var))
                 self.assertTrue(value(m.d3.indicator_var))
-                self.assertRegex(
-                    output.getvalue(), r'Total number of equality constraints\.*:\s+0\b'
+                text = output.getvalue()
+                eq_counts = re.findall(
+                    r'Total number of equality constraints\.*:\s+(\d+)\b', text
                 )
+                self.assertTrue(eq_counts)
+                self.assertTrue(all(cnt == '0' for cnt in eq_counts), eq_counts)
+                self.assertNotIn('too few degrees of freedom', text.lower())
 
     @unittest.skipUnless(
         SolverFactory('glpk').available(exception_flag=False)
@@ -680,10 +685,11 @@ class TestGDPoptLBBTrivialConstraints(unittest.TestCase):
 
         SolverFactory.register(stub_name)(_InspectingStubSolver)
         try:
-            # 1. Violated trivial constraint (x - x >= 1, missed by FBBT)
-            #    must be caught before invoking the subsolver.
+            # 1. Violated trivial constraint (x - x >= 1 on [0, 100], missed
+            #    by FBBT's default 10 iterations) must be caught before
+            #    invoking the subsolver.
             m_inf = ConcreteModel()
-            m_inf.x = Var(bounds=(0, 10), initialize=1.0)
+            m_inf.x = Var(bounds=(0, 100), initialize=1.0)
             m_inf.c_bad = Constraint(expr=m_inf.x - m_inf.x >= 1)
             m_inf.obj = Objective(expr=m_inf.x)
             solver, cfg = _setup_solver(m_inf)

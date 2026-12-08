@@ -475,6 +475,8 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
     def _deactivate_trivial_constraints(self, subproblem, config):
         """Deactivate constant/trivial constraints (such as fixed XOR equalities)."""
         tol = config.constraint_tolerance
+        # TrivialConstraintDeactivator uses non-strict <= / >= violation checks
+        # that falsely reject exact equalities (e.g., 1 == 1) when tolerance=0.
         TransformationFactory('contrib.deactivate_trivial_constraints').apply_to(
             subproblem,
             tmp=False,
