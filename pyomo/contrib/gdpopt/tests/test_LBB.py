@@ -13,6 +13,7 @@ from io import StringIO
 import logging
 from math import fabs
 from os.path import abspath, dirname, join, normpath
+import re
 
 import pyomo.common.unittest as unittest
 
@@ -554,6 +555,190 @@ class TestGDPoptLBBSubproblemErrors(unittest.TestCase):
             RuntimeError, "simulated solver infrastructure failure"
         ):
             solver._solve_local_rnGDP_subproblem(model, config)
+
+
+class TestGDPoptLBBTrivialConstraints(unittest.TestCase):
+    """LBB must deactivate trivial constraints (such as fixed XOR equalities)."""
+
+    @unittest.skipUnless(
+        SolverFactory('glpk').available(exception_flag=False)
+        and SolverFactory('ipopt').available(exception_flag=False),
+        "GLPK and Ipopt are required",
+    )
+    def test_leaf_deactivates_fixed_xor_constraints_with_more_disjunctions_than_vars(
+        self,
+    ):
+        for solve_local in (False, True):
+            with self.subTest(solve_local_rnGDP=solve_local):
+                m = ConcreteModel()
+                m.x = Var(bounds=(0, 10), initialize=5.0)
+                m.d1 = Disjunct()
+                m.d2 = Disjunct()
+                m.d1.c = Constraint(expr=m.x >= 2)
+                m.d2.c = Constraint(expr=m.x >= 3)
+                m.disj1 = Disjunction(expr=[m.d1, m.d2])
+                m.d3 = Disjunct()
+                m.d4 = Disjunct()
+                m.d3.c = Constraint(expr=(m.x - 4.5) ** 2 <= 1)
+                m.d4.c = Constraint(expr=m.x >= 6)
+                m.disj2 = Disjunction(expr=[m.d3, m.d4])
+                m.obj = Objective(expr=m.x)
+
+                with capture_output() as output:
+                    res = SolverFactory('gdpopt.lbb').solve(
+                        m,
+                        minlp_solver='glpk',
+                        local_minlp_solver='glpk',
+                        relaxed_nlp_solver='ipopt',
+                        relaxed_nlp_solver_args={'tee': True},
+                        solve_local_rnGDP=solve_local,
+                    )
+
+                self.assertEqual(
+                    res.solver.termination_condition, TerminationCondition.optimal
+                )
+                self.assertAlmostEqual(value(m.x), 3.5, places=4)
+                self.assertTrue(value(m.d1.indicator_var))
+                self.assertTrue(value(m.d3.indicator_var))
+                text = output.getvalue()
+                eq_counts = re.findall(
+                    r'Total number of equality constraints\.*:\s+(\d+)\b', text
+                )
+                self.assertTrue(eq_counts)
+                self.assertTrue(all(cnt == '0' for cnt in eq_counts), eq_counts)
+                self.assertNotIn('too few degrees of freedom', text.lower())
+
+    @unittest.skipUnless(
+        SolverFactory('glpk').available(exception_flag=False)
+        and SolverFactory('ipopt').available(exception_flag=False),
+        "GLPK and Ipopt are required",
+    )
+    def test_single_variable_single_disjunction_leaf_has_no_spurious_xor_equality(self):
+        # On Ipopt 3.13, leaving the fixed XOR equality (1 + 0 == 1) active on
+        # a 1-variable leaf makes the subproblem appear square (n_vars == n_eq)
+        # and exit at the bound-pushed initial point (4.015) without optimizing.
+        m = ConcreteModel()
+        m.x = Var(bounds=(0, 10), initialize=5.0)
+        m.d1 = Disjunct()
+        m.d2 = Disjunct()
+        m.d1.c_lin = Constraint(expr=m.x >= 4)
+        m.d1.c_nl = Constraint(expr=(m.x - 4.5) ** 2 <= 1)
+        m.d2.c_lin = Constraint(expr=m.x >= 5)
+        m.d2.c_nl = Constraint(expr=(m.x - 6) ** 2 <= 1)
+        m.disj = Disjunction(expr=[m.d1, m.d2])
+        m.obj = Objective(expr=m.x)
+
+        with capture_output() as output:
+            res = SolverFactory('gdpopt.lbb').solve(
+                m,
+                minlp_solver='glpk',
+                relaxed_nlp_solver='ipopt',
+                relaxed_nlp_solver_args={'tee': True},
+            )
+
+        self.assertEqual(res.solver.termination_condition, TerminationCondition.optimal)
+        self.assertAlmostEqual(value(m.x), 4.0, places=4)
+        self.assertTrue(value(m.d1.indicator_var))
+        self.assertRegex(
+            output.getvalue(), r'Total number of equality constraints\.*:\s+0\b'
+        )
+
+    def test_infeasible_trivial_zero_tolerance_and_internal_node_preservation(self):
+        from pyomo.opt import SolverStatus
+
+        stub_name = '_gdpopt_lbb_test_trivial_inspector'
+        recorded = []
+
+        class _InspectingStubSolver:
+            def available(self, exception_flag=True):
+                return True
+
+            def solve(self, model, **kwds):
+                active_names = [
+                    c.local_name
+                    for c in model.component_data_objects(
+                        Constraint, active=True, descend_into=True
+                    )
+                ]
+                recorded.append(active_names)
+                model.x.set_value(2.0)
+                res = SolverResults()
+                res.solver.status = SolverStatus.ok
+                res.solver.termination_condition = TerminationCondition.optimal
+                res.problem.lower_bound = 2.0
+                res.problem.upper_bound = 2.0
+                return res
+
+        def _setup_solver(model, constraint_tolerance=1e-6):
+            solver = GDP_LBB_Solver()
+            solver.pyomo_results = SolverResults()
+            solver.pyomo_results.problem.sense = minimize
+            solver.original_util_block = add_util_block(model)
+            add_algebraic_variable_list(solver.original_util_block)
+            config = solver.CONFIG()
+            config.minlp_solver = stub_name
+            config.local_minlp_solver = stub_name
+            config.relaxed_nlp_solver = stub_name
+            config.constraint_tolerance = constraint_tolerance
+            config.time_limit = None
+            return solver, config
+
+        SolverFactory.register(stub_name)(_InspectingStubSolver)
+        try:
+            # 1. Violated trivial constraint (x - x >= 1 on [0, 100], missed
+            #    by FBBT's default 10 iterations) must be caught before
+            #    invoking the subsolver.
+            m_inf = ConcreteModel()
+            m_inf.x = Var(bounds=(0, 100), initialize=1.0)
+            m_inf.c_bad = Constraint(expr=m_inf.x - m_inf.x >= 1)
+            m_inf.obj = Objective(expr=m_inf.x)
+            solver, cfg = _setup_solver(m_inf)
+            self.assertEqual(
+                solver._solve_rnGDP_subproblem(m_inf, cfg), (float('inf'), float('inf'))
+            )
+            self.assertEqual(
+                solver._solve_local_rnGDP_subproblem(m_inf, cfg),
+                (float('-inf'), float('inf')),
+            )
+            self.assertEqual(len(recorded), 0)
+
+            # 2. Internal node with one branched disjunction (fixed XOR) and
+            #    one unbranched disjunction (unfixed XOR) under tolerance=0.0:
+            #    fixed XOR is deactivated without false infeasibility while
+            #    unbranched XOR stays active.
+            m_mix = ConcreteModel()
+            m_mix.x = Var(bounds=(0, 10), initialize=1.0)
+            m_mix.d1 = Disjunct()
+            m_mix.d2 = Disjunct()
+            m_mix.d1.c = Constraint(expr=m_mix.x >= 2)
+            m_mix.d2.c = Constraint(expr=m_mix.x >= 3)
+            m_mix.disj1 = Disjunction(expr=[m_mix.d1, m_mix.d2])
+            m_mix.d3 = Disjunct()
+            m_mix.d4 = Disjunct()
+            m_mix.d3.c = Constraint(expr=m_mix.x >= 1)
+            m_mix.d4.c = Constraint(expr=m_mix.x >= 4)
+            m_mix.disj2 = Disjunction(expr=[m_mix.d3, m_mix.d4])
+            m_mix.obj = Objective(expr=m_mix.x)
+
+            m_mix.d1.indicator_var.fix(True)
+            m_mix.d2.deactivate()
+            solver, cfg = _setup_solver(m_mix, constraint_tolerance=0.0)
+            lb, ub = solver._solve_rnGDP_subproblem(m_mix, cfg)
+            self.assertAlmostEqual(lb, 2.0)
+            self.assertAlmostEqual(ub, 2.0)
+            self.assertEqual(len(recorded), 1)
+            self.assertNotIn('disj1_xor', recorded[0])
+            self.assertIn('disj2_xor', recorded[0])
+
+            # Same check for local screening path
+            lb_loc, ub_loc = solver._solve_local_rnGDP_subproblem(m_mix, cfg)
+            self.assertEqual(lb_loc, float('-inf'))
+            self.assertAlmostEqual(ub_loc, 2.0)
+            self.assertEqual(len(recorded), 2)
+            self.assertNotIn('disj1_xor', recorded[1])
+            self.assertIn('disj2_xor', recorded[1])
+        finally:
+            SolverFactory.unregister(stub_name)
 
 
 if __name__ == '__main__':
