@@ -84,6 +84,21 @@ class SuppressInfeasibleWarning:
         logger.removeFilter(self.warning_filter)
 
 
+def apply_solver_time_limit(solver_name, solver_args, timing, time_limit):
+    """Apply remaining GDPopt time limit to per-solve kwargs without mutating caller lists."""
+    if not time_limit or solver_name not in ('gams', 'multisolve'):
+        return
+    elapsed = get_main_elapsed_time(timing)
+    remaining = max(time_limit - elapsed, 1)
+    if solver_name == 'gams':
+        solver_args['add_options'] = list(solver_args.get('add_options') or [])
+        solver_args['add_options'].append('option reslim=%s;' % remaining)
+    elif solver_name == 'multisolve':
+        solver_args['time_limit'] = min(
+            solver_args.get('time_limit', float('inf')), remaining
+        )
+
+
 def solve_continuous_problem(m, config):
     logger = config.logger
     logger.info('Problem has no discrete decisions.')

@@ -19,8 +19,8 @@ from pyomo.contrib.gdpopt.solve_discrete_problem import (
 )
 from pyomo.contrib.gdpopt.util import (
     SuppressInfeasibleWarning,
+    apply_solver_time_limit,
     is_feasible,
-    get_main_elapsed_time,
 )
 from pyomo.core import Constraint, TransformationFactory, Objective, Block
 import pyomo.core.expr as EXPR
@@ -34,16 +34,7 @@ def configure_and_call_solver(model, solver, args, problem_type, timing, time_li
         raise RuntimeError("%s solver %s is not available." % (problem_type, solver))
     with SuppressInfeasibleWarning():
         solver_args = dict(args)
-        if time_limit:
-            elapsed = get_main_elapsed_time(timing)
-            remaining = max(time_limit - elapsed, 1)
-            if solver == 'gams':
-                solver_args['add_options'] = solver_args.get('add_options', [])
-                solver_args['add_options'].append('option reslim=%s;' % remaining)
-            elif solver == 'multisolve':
-                solver_args['time_limit'] = min(
-                    solver_args.get('time_limit', float('inf')), remaining
-                )
+        apply_solver_time_limit(solver, solver_args, timing, time_limit)
         try:
             results = opt.solve(model, **solver_args)
         except ValueError as err:
