@@ -497,17 +497,20 @@ class GAMS(SolverBase):
                     model.rc.update(results.solution_loader.get_reduced_costs())
 
             else:
-                results.incumbent_objective = value(
-                    replace_expressions(
-                        obj[0].expr,
-                        substitution_map={
-                            id(v): val
-                            for v, val in results.solution_loader.get_vars().items()
-                        },
-                        descend_into_named_expressions=True,
-                        remove_named_expressions=True,
+                if len(obj) == 1:
+                    results.incumbent_objective = value(
+                        replace_expressions(
+                            obj[0].expr,
+                            substitution_map={
+                                id(v): val
+                                for v, val in results.solution_loader.get_vars().items()
+                            },
+                            descend_into_named_expressions=True,
+                            remove_named_expressions=True,
+                        )
                     )
-                )
+                else:
+                    results.incumbent_objective = None
 
         return results
 

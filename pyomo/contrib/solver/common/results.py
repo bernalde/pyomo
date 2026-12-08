@@ -278,6 +278,7 @@ legacy_termination_condition_map = {
     TerminationCondition.error: LegacyTerminationCondition.error,
     TerminationCondition.interrupted: LegacyTerminationCondition.resourceInterrupt,
     TerminationCondition.licensingProblems: LegacyTerminationCondition.licensingProblems,
+    TerminationCondition.emptyModel: LegacyTerminationCondition.unknown,
 }
 
 
@@ -295,6 +296,7 @@ legacy_solver_status_map = {
     TerminationCondition.error: LegacySolverStatus.error,
     TerminationCondition.interrupted: LegacySolverStatus.aborted,
     TerminationCondition.licensingProblems: LegacySolverStatus.error,
+    TerminationCondition.emptyModel: LegacySolverStatus.unknown,
 }
 
 

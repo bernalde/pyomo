@@ -28,9 +28,14 @@ from pyomo.core.base.label import NumericLabeler
 from pyomo.core.staleflag import StaleFlagManager
 from pyomo.scripting.solve_config import default_config_block
 from pyomo.contrib.solver.common.config import SolverConfig, PersistentSolverConfig
-from pyomo.contrib.solver.common.util import get_objective
+from pyomo.contrib.solver.common.util import (
+    NoFeasibleSolutionError,
+    NoSolutionError,
+    get_objective,
+)
 from pyomo.contrib.solver.common.results import (
     Results,
+    SolutionStatus,
     legacy_solver_status_map,
     legacy_termination_condition_map,
     legacy_solution_status_map,
@@ -497,7 +502,9 @@ class LegacySolverWrapper:
             raise NotImplementedError('Still working on this')
         if logfile is not NOTSET and logfile is not None:
             raise NotImplementedError('Still working on this')
-        if keepfiles or 'keepfiles' in self.config:
+        if (keepfiles is not NOTSET and keepfiles) or (
+            'keepfiles' in self.config and self.config.keepfiles
+        ):
             cwd = os.getcwd()
             deprecation_warning(
                 "`keepfiles` has been deprecated in the new solver interface. "
@@ -561,9 +568,28 @@ class LegacySolverWrapper:
         symbol_map.default_labeler = NumericLabeler('x')
         legacy_results._smap_id = None
 
+        has_solution = results.solution_status in (
+            SolutionStatus.feasible,
+            SolutionStatus.optimal,
+        )
         if load_solutions:
-            results.solution_loader.load_import_suffixes()
-        elif results.incumbent_objective is not None:
+            if (
+                results.solution_loader is not None
+                and results.solution_status != SolutionStatus.noSolution
+            ):
+                timer = getattr(results.timing_info, 'timer', None)
+                if timer is not None:
+                    timer.start('load solution')
+                try:
+                    results.solution_loader.load_solution()
+                except (NoSolutionError, NoFeasibleSolutionError):
+                    pass
+                finally:
+                    if timer is not None:
+                        timer.stop('load solution')
+        elif results.solution_loader is not None and (
+            has_solution or results.incumbent_objective is not None
+        ):
             for var, val in results.solution_loader.get_vars().items():
                 legacy_soln.variable[symbol_map.getSymbol(var)] = {'Value': val}
             if hasattr(model, 'dual') and model.dual.import_enabled():
@@ -637,7 +663,15 @@ class LegacySolverWrapper:
         filtered_args = {k: loc[k] for k in map_args if loc.get(k, None) is not None}
         self._map_config(**filtered_args)
 
-        results: Results = super().solve(model)
+        # Defer solution loading to _solution_handler so legacy callers receive
+        # SolverResults (e.g., TerminationCondition.infeasible) rather than v2
+        # NoFeasibleSolutionError/NoSolutionError when no feasible solution exists.
+        orig_load_solutions = self.config.load_solutions
+        self.config.load_solutions = False
+        try:
+            results: Results = super().solve(model)
+        finally:
+            self.config.load_solutions = orig_load_solutions
         legacy_results, legacy_soln = self._map_results(model, results)
         legacy_results = self._solution_handler(
             load_solutions, model, results, legacy_results, legacy_soln
