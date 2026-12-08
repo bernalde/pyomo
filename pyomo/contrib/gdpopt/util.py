@@ -10,7 +10,9 @@
 
 from contextlib import contextmanager
 import logging
+import math
 from math import fabs
+import numbers
 import sys
 
 from pyomo.common import timing
@@ -30,6 +32,7 @@ from pyomo.core import (
     Var,
 )
 from pyomo.core.expr.numvalue import native_types
+from pyomo.core.expr.visitor import identify_variables
 from pyomo.gdp import Disjunct, Disjunction
 from pyomo.gdp.util import _parent_disjunct
 from pyomo.opt import SolverFactory
@@ -389,8 +392,9 @@ class fix_discrete_problem_solution_in_subproblem(fix_discrete_solution_in_subpr
 def is_feasible(model, config):
     """Checks to see if the algebraic model is feasible in its current state.
 
-    Checks variable bounds and active constraints. Not for use with
-    untransformed GDP models.
+    Checks active constraints, active objectives, variable bounds, and discrete
+    integrality against configured tolerances. Not for use with untransformed
+    GDP models.
 
     """
     disj = next(model.component_data_objects(ctype=Disjunct, active=True), None)
@@ -403,40 +407,89 @@ def is_feasible(model, config):
         )
 
     config.logger.debug('Checking if model is feasible.')
+
+    def _is_finite_real(val):
+        return isinstance(val, numbers.Real) and math.isfinite(val)
+
+    vars_to_check = ComponentSet(
+        model.component_data_objects(ctype=Var, active=True, descend_into=True)
+    )
     for constr in model.component_data_objects(
         ctype=Constraint, active=True, descend_into=True
     ):
+        vars_to_check.update(identify_variables(constr.body, include_fixed=True))
+        try:
+            body_val = value(constr.body, exception=False)
+        except (ArithmeticError, ValueError):
+            config.logger.info('%s: error evaluating constraint body' % (constr.name,))
+            return False
+        if not _is_finite_real(body_val):
+            config.logger.info(
+                '%s: body has non-finite or missing value (%r)'
+                % (constr.name, body_val)
+            )
+            return False
         # Check constraint lower bound
         if constr.lower is not None and (
-            value(constr.lower) - value(constr.body) >= config.constraint_tolerance
+            value(constr.lower) - body_val > config.constraint_tolerance
         ):
             config.logger.info(
-                '%s: body %s < LB %s'
-                % (constr.name, value(constr.body), value(constr.lower))
+                '%s: body %s < LB %s' % (constr.name, body_val, value(constr.lower))
             )
             return False
         # check constraint upper bound
         if constr.upper is not None and (
-            value(constr.body) - value(constr.upper) >= config.constraint_tolerance
+            body_val - value(constr.upper) > config.constraint_tolerance
         ):
             config.logger.info(
-                '%s: body %s > UB %s'
-                % (constr.name, value(constr.body), value(constr.upper))
+                '%s: body %s > UB %s' % (constr.name, body_val, value(constr.upper))
             )
             return False
-    for var in model.component_data_objects(ctype=Var, descend_into=True):
-        # Check variable lower bound
-        if var.has_lb() and value(var.lb) - value(var) >= config.variable_tolerance:
+    for obj in model.component_data_objects(
+        ctype=Objective, active=True, descend_into=True
+    ):
+        vars_to_check.update(identify_variables(obj.expr, include_fixed=True))
+        try:
+            obj_val = value(obj.expr, exception=False)
+        except (ArithmeticError, ValueError):
+            config.logger.info('%s: error evaluating objective' % (obj.name,))
+            return False
+        if not _is_finite_real(obj_val):
             config.logger.info(
-                '%s: value %s < LB %s' % (var.name, value(var), value(var.lb))
+                '%s: objective has non-finite or missing value (%r)'
+                % (obj.name, obj_val)
             )
             return False
+    int_tol = getattr(config, 'integer_tolerance', None)
+    for var in vars_to_check:
+        var_val = value(var, exception=False)
+        if var_val is None:
+            continue
+        if not _is_finite_real(var_val):
+            config.logger.info('%s: value is non-finite (%r)' % (var.name, var_val))
+            return False
+        # Check variable lower bound (scaled for large bounds to accommodate
+        # interior-point bound relaxation such as IPOPT's bound_relax_factor)
+        if var.has_lb():
+            lb_val = value(var.lb)
+            lb_tol = config.variable_tolerance * max(1.0, abs(lb_val))
+            if lb_val - var_val > lb_tol:
+                config.logger.info('%s: value %s < LB %s' % (var.name, var_val, lb_val))
+                return False
         # Check variable upper bound
-        if var.has_ub() and value(var) - value(var.ub) >= config.variable_tolerance:
-            config.logger.info(
-                '%s: value %s > UB %s' % (var.name, value(var), value(var.ub))
-            )
-            return False
+        if var.has_ub():
+            ub_val = value(var.ub)
+            ub_tol = config.variable_tolerance * max(1.0, abs(ub_val))
+            if var_val - ub_val > ub_tol:
+                config.logger.info('%s: value %s > UB %s' % (var.name, var_val, ub_val))
+                return False
+        if int_tol is not None and not var.is_continuous():
+            if abs(var_val - round(var_val)) > int_tol:
+                config.logger.info(
+                    '%s: discrete value %s violates integer_tolerance %s'
+                    % (var.name, var_val, int_tol)
+                )
+                return False
     config.logger.info('Model is feasible.')
     return True
 

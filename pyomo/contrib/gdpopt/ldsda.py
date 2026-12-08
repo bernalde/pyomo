@@ -31,7 +31,15 @@ from pyomo.contrib.gdpopt.config_options import (
     _add_nlp_solve_configs,
 )
 from pyomo.contrib.gdpopt.nlp_initialization import restore_vars_to_original_values
-from pyomo.contrib.gdpopt.util import SuppressInfeasibleWarning, get_main_elapsed_time
+from pyomo.contrib.gdpopt.solve_subproblem import (
+    _normalize_solver_message,
+    _subproblem_requires_feasibility_check,
+)
+from pyomo.contrib.gdpopt.util import (
+    SuppressInfeasibleWarning,
+    get_main_elapsed_time,
+    is_feasible,
+)
 from pyomo.contrib.satsolver.satsolver import satisfiable
 from pyomo.core import minimize, Suffix, TransformationFactory, Objective, value
 from pyomo.opt import SolverFactory
@@ -583,7 +591,8 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         """
         if subproblem_result is None:
             return False
-        if subproblem_result.solver.termination_condition in {
+        term_cond = subproblem_result.solver.termination_condition
+        if term_cond in {
             tc.optimal,
             tc.feasible,
             tc.globallyOptimal,
@@ -592,6 +601,23 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
             tc.maxIterations,
             tc.maxEvaluations,
         }:
+            if _subproblem_requires_feasibility_check(
+                subproblem_result, term_cond
+            ) and not is_feasible(subproblem, config):
+                config.logger.warning(
+                    'LDSDA subproblem solver returned %s (status=%s, '
+                    'message=%r), but solution violates configured tolerances '
+                    '(constraint_tolerance=%s, variable_tolerance=%s). '
+                    'Ignoring infeasible solution.'
+                    % (
+                        term_cond,
+                        getattr(subproblem_result.solver, 'status', None),
+                        _normalize_solver_message(subproblem_result),
+                        config.constraint_tolerance,
+                        config.variable_tolerance,
+                    )
+                )
+                return False
             primal_bound = (
                 subproblem_result.problem.upper_bound
                 if self.objective_sense == minimize
