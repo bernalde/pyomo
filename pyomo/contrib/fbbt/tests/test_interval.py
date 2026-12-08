@@ -8,6 +8,7 @@
 # ____________________________________________________________________________________
 
 import math
+import warnings
 import pyomo.common.unittest as unittest
 from pyomo.common.dependencies import numpy as np, numpy_available
 from pyomo.common.errors import InfeasibleConstraintException
@@ -410,6 +411,48 @@ class IntervalTestBase:
         self.assertEqual(lb, -interval.inf)
         self.assertEqual(ub, interval.inf)
 
+    @unittest.skipUnless(numpy_available, 'Numpy is not available.')
+    def test_numpy_scalar_bounds_no_runtime_warning(self):
+        with warnings.catch_warnings(record=True) as records:
+            warnings.simplefilter('always', RuntimeWarning)
+            for dtype in (np.float64, np.float32, np.int64):
+                lb, ub = self.mul(dtype(0), dtype(1), -interval.inf, interval.inf)
+                self.assertEqual(lb, -interval.inf)
+                self.assertEqual(ub, interval.inf)
+
+                lb, ub = self.div(dtype(0), dtype(0), dtype(0), dtype(1), 1e-8)
+                self.assertEqual(lb, -interval.inf)
+                self.assertEqual(ub, interval.inf)
+
+            lb, ub = self.mul(
+                np.float64(1e200),
+                np.float64(1e200),
+                np.float64(1e200),
+                np.float64(1e200),
+            )
+            self.assertEqual(lb, interval.inf)
+            self.assertEqual(ub, interval.inf)
+
+            lb, ub = self.add(
+                np.float64(1e308),
+                np.float64(1e308),
+                np.float64(1e308),
+                np.float64(1e308),
+            )
+            self.assertEqual(lb, interval.inf)
+            self.assertEqual(ub, interval.inf)
+
+            lb, ub = self.sub(
+                np.float64(1e308),
+                np.float64(1e308),
+                np.float64(-1e308),
+                np.float64(-1e308),
+            )
+            self.assertEqual(lb, interval.inf)
+            self.assertEqual(ub, interval.inf)
+
+        self.assertEqual(records, [])
+
 
 class TestInterval(IntervalTestBase, unittest.TestCase):
     def setUp(self):
@@ -431,3 +474,100 @@ class TestInterval(IntervalTestBase, unittest.TestCase):
         self.atan = interval.atan
         self._inverse_power1 = interval._inverse_power1
         self._inverse_power2 = interval._inverse_power2
+
+    @unittest.skipUnless(numpy_available, 'Numpy is not available.')
+    def test_numpy_inf_cancellation_no_runtime_warning(self):
+        with warnings.catch_warnings(record=True) as records:
+            warnings.simplefilter('always', RuntimeWarning)
+            lb, ub = self.add(
+                np.float64(interval.inf),
+                np.float64(interval.inf),
+                np.float64(-interval.inf),
+                np.float64(-interval.inf),
+            )
+            self.assertTrue(math.isnan(lb))
+            self.assertTrue(math.isnan(ub))
+
+            lb, ub = self.sub(
+                np.float64(interval.inf),
+                np.float64(interval.inf),
+                np.float64(interval.inf),
+                np.float64(interval.inf),
+            )
+            self.assertTrue(math.isnan(lb))
+            self.assertTrue(math.isnan(ub))
+
+        self.assertEqual(records, [])
+
+    @unittest.skipUnless(numpy_available, 'Numpy is not available.')
+    def test_numpy_int64_precision_complex_rejection_and_extended_ops(self):
+        # Preserve exact 64-bit integer precision above 2**53
+        big = 2**53 + 1
+        lb, ub = self.add(np.int64(big), np.int64(big), np.int64(1), np.int64(1))
+        self.assertIs(type(lb), int)
+        self.assertIs(type(ub), int)
+        self.assertEqual(lb, big + 1)
+        self.assertEqual(ub, big + 1)
+
+        # Reject complex NumPy scalars with TypeError instead of ComplexWarning
+        with self.assertRaises(TypeError):
+            self.add(np.complex128(1 + 2j), np.complex128(1 + 2j), 0, 0)
+
+        with warnings.catch_warnings(record=True) as records:
+            warnings.simplefilter('always', RuntimeWarning)
+
+            # eq / ineq without overflow or NEP 50 float32 tolerance loss
+            self.assertEqual(
+                interval.eq(
+                    np.float64(-1e308),
+                    np.float64(1e308),
+                    np.float64(0.0),
+                    np.float64(0.0),
+                    1e-8,
+                ),
+                (interval._false, interval._true),
+            )
+            self.assertEqual(
+                interval.ineq(
+                    1.0 + 5e-8, 1.0 + 5e-8, np.float32(1.0), np.float32(1.0), 1e-8
+                ),
+                (interval._false, interval._false),
+            )
+            self.assertEqual(
+                interval.ineq(
+                    np.float64(1.0 + 5e-9),
+                    np.float64(1.0 + 5e-9),
+                    np.float32(1.0),
+                    np.float32(1.0),
+                    1e-8,
+                ),
+                (interval._true, interval._true),
+            )
+
+            # power overflow maps cleanly to signed infinity
+            lb, ub = self.power(np.float64(0.0), np.float64(1e200), 2, 2, 1e-8)
+            self.assertEqual((lb, ub), (0.0, interval.inf))
+            lb, ub = self.power(np.float64(-1e200), np.float64(-1e200), 3, 3, 1e-8)
+            self.assertEqual((lb, ub), (-interval.inf, -interval.inf))
+            lb, ub = self.power(np.int64(10**10), np.int64(10**10), 2, 2, 1e-8)
+            self.assertEqual((lb, ub), (10**20, 10**20))
+
+            # interval_abs / _inverse_abs / _inverse_power1 with int64 min / uint64
+            self.assertEqual(
+                interval.interval_abs(np.int64(-(2**63)), np.int64(0)), (0, 2**63)
+            )
+            self.assertEqual(interval._inverse_abs(np.uint64(0), np.uint64(5)), (-5, 5))
+            xl, xu = self._inverse_power1(
+                np.int64(-(2**63)),
+                np.int64(0),
+                np.int64(3),
+                np.int64(3),
+                -interval.inf,
+                interval.inf,
+                1e-8,
+            )
+            self.assertTrue(math.isfinite(xl))
+            self.assertLess(xl, 0)
+            self.assertEqual(xu, 0.0)
+
+        self.assertEqual(records, [])

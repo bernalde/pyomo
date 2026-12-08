@@ -36,7 +36,7 @@ from pyomo.common.config import (
     NonNegativeFloat,
     NonNegativeInt,
 )
-from pyomo.common.numeric_types import native_types
+from pyomo.common.numeric_types import native_numeric_types, native_types
 
 logger = logging.getLogger(__name__)
 
@@ -1054,7 +1054,12 @@ def _before_constant(visitor, child):
     if child in visitor.bnds_dict:
         pass
     else:
-        visitor.bnds_dict[child] = (child, child)
+        val = (
+            interval._as_native_numeric(child)
+            if child.__class__ in native_numeric_types
+            else child
+        )
+        visitor.bnds_dict[child] = (val, val)
     return False, None
 
 
@@ -1063,14 +1068,20 @@ def _before_var(visitor, child):
         return False, None
     elif child.is_fixed() and not visitor.ignore_fixed:
         lb = value(child.value)
+        if lb.__class__ in native_numeric_types:
+            lb = interval._as_native_numeric(lb)
         ub = lb
     else:
         lb = child.lb
         ub = child.ub
         if lb is None:
             lb = -interval.inf
+        elif lb.__class__ in native_numeric_types:
+            lb = interval._as_native_numeric(lb)
         if ub is None:
             ub = interval.inf
+        elif ub.__class__ in native_numeric_types:
+            ub = interval._as_native_numeric(ub)
         if lb - visitor.feasibility_tol > ub:
             raise InfeasibleConstraintException(
                 'Variable has a lower bound that is larger than its '
@@ -1084,6 +1095,8 @@ def _before_NPV(visitor, child):
     if child in visitor.bnds_dict:
         return False, None
     val = value(child)
+    if val.__class__ in native_numeric_types:
+        val = interval._as_native_numeric(val)
     visitor.bnds_dict[child] = (val, val)
     return False, None
 
@@ -1193,11 +1206,14 @@ class _FBBTVisitorRootToLeaf(ExpressionValueVisitor):
     def visiting_potential_leaf(self, node):
         if node.__class__ in nonpyomo_leaf_types:
             lb, ub = self.bnds_dict[node]
-            if abs(lb - value(node)) > self.feasibility_tol:
+            node_val = value(node)
+            if node_val.__class__ in native_numeric_types:
+                node_val = interval._as_native_numeric(node_val)
+            if abs(lb - node_val) > self.feasibility_tol:
                 raise InfeasibleConstraintException(
                     'Detected an infeasible constraint.'
                 )
-            if abs(ub - value(node)) > self.feasibility_tol:
+            if abs(ub - node_val) > self.feasibility_tol:
                 raise InfeasibleConstraintException(
                     'Detected an infeasible constraint.'
                 )
@@ -1265,11 +1281,14 @@ class _FBBTVisitorRootToLeaf(ExpressionValueVisitor):
 
         if not node.is_potentially_variable():
             lb, ub = self.bnds_dict[node]
-            if abs(lb - value(node)) > self.feasibility_tol:
+            node_val = value(node)
+            if node_val.__class__ in native_numeric_types:
+                node_val = interval._as_native_numeric(node_val)
+            if abs(lb - node_val) > self.feasibility_tol:
                 raise InfeasibleConstraintException(
                     'Detected an infeasible constraint.'
                 )
-            if abs(ub - value(node)) > self.feasibility_tol:
+            if abs(ub - node_val) > self.feasibility_tol:
                 raise InfeasibleConstraintException(
                     'Detected an infeasible constraint.'
                 )

@@ -21,6 +21,7 @@ from pyomo.core.expr.numeric_expr import (
 )
 import math
 import platform
+import warnings
 from io import StringIO
 
 flib = find_library("asl_external_demo")
@@ -1388,3 +1389,76 @@ class TestFBBT(FbbtTestBase, unittest.TestCase):
                     _before_child_handlers.pop(t, None)
                 else:
                     _before_child_handlers[t] = fcn
+
+    @unittest.skipUnless(numpy_available, "Test requires numpy")
+    def test_numpy_scalar_bounds_no_runtime_warning(self):
+        for bound_type in (np.float64, np.float32, np.int64):
+            m = pyo.ConcreteModel()
+            m.x = pyo.Var(bounds=(bound_type(0), bound_type(1)))
+            m.y = pyo.Var(bounds=(bound_type(0), bound_type(1)))
+            m.z = pyo.Var()
+            m.c = pyo.Constraint(expr=m.x * m.y == 0)
+
+            with warnings.catch_warnings(record=True) as records:
+                warnings.simplefilter("always", RuntimeWarning)
+                self.tightener(m.c)
+                lb, ub = compute_bounds_on_expr(m.x * m.z)
+
+            self.assertEqual(records, [])
+            self.assertEqual(m.x.bounds, (0, 1))
+            self.assertEqual(m.y.bounds, (0, 1))
+            self.assertIsNone(lb)
+            self.assertIsNone(ub)
+
+    @unittest.skipUnless(numpy_available, "Test requires numpy")
+    def test_numpy_int64_precision_and_ops_no_warnings(self):
+        # 64-bit integer precision above 2**53 must not be lost to float coercion
+        m_prec = pyo.ConcreteModel()
+        big = 2**53 + 1
+        m_prec.x = pyo.Var(bounds=(np.int64(big), np.int64(big)))
+        m_prec.y = pyo.Var(bounds=(np.int64(1), np.int64(1)))
+        m_prec.c = pyo.Constraint(expr=m_prec.x + m_prec.y == big + 1)
+        self.tightener(m_prec.c)
+
+        # Inf constant leaf, power/x*x overflow, eq/abs/uint64/int64-min
+        with warnings.catch_warnings(record=True) as records:
+            warnings.simplefilter("always", RuntimeWarning)
+
+            m_inf = pyo.ConcreteModel()
+            m_inf.x = pyo.Var(bounds=(0, 1))
+            m_inf.c = pyo.Constraint(expr=m_inf.x <= np.float64(np.inf))
+            self.tightener(m_inf.c)
+
+            m_param_inf = pyo.ConcreteModel()
+            m_param_inf.x = pyo.Var(bounds=(0, 1))
+            m_param_inf.p = pyo.Param(initialize=np.float64(np.inf), mutable=True)
+            m_param_inf.c = pyo.Constraint(expr=m_param_inf.x <= m_param_inf.p)
+            self.tightener(m_param_inf.c)
+
+            m_pow = pyo.ConcreteModel()
+            m_pow.x = pyo.Var(bounds=(np.float64(0), np.float64(1e200)))
+            m_pow.c = pyo.Constraint(expr=m_pow.x * m_pow.x <= 4)
+            self.tightener(m_pow.c)
+            self.assertAlmostEqual(m_pow.x.ub, 2.0)
+
+            m_neg_pow = pyo.ConcreteModel()
+            m_neg_pow.x = pyo.Var(bounds=(np.int64(1), np.int64(4)))
+            m_neg_pow.c = pyo.Constraint(expr=m_neg_pow.x**-1 == 0.5)
+            self.tightener(m_neg_pow.c)
+            self.assertAlmostEqual(m_neg_pow.x.lb, 2.0)
+            self.assertAlmostEqual(m_neg_pow.x.ub, 2.0)
+
+            m_abs = pyo.ConcreteModel()
+            m_abs.x = pyo.Var(bounds=(np.int64(-(2**63)), np.int64(0)))
+            m_abs.c = pyo.Constraint(expr=abs(m_abs.x) <= np.uint64(5))
+            self.tightener(m_abs.c)
+            self.assertAlmostEqual(m_abs.x.lb, -5.0)
+
+            m_eq = pyo.ConcreteModel()
+            m_eq.x = pyo.Var(bounds=(np.int64(-(2**63)), np.int64(0)))
+            m_eq.y = pyo.Var(bounds=(np.int64(-(2**63)), np.int64(0)))
+            m_eq.c = pyo.Constraint(expr=m_eq.x == m_eq.y)
+            self.tightener(m_eq.c, deactivate_satisfied_constraints=True)
+            self.assertTrue(m_eq.c.active)
+
+        self.assertEqual(records, [])

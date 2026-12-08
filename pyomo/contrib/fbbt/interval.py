@@ -9,10 +9,50 @@
 
 import math
 import logging
+import numbers
 from pyomo.common.errors import InfeasibleConstraintException, IntervalException
+from pyomo.common.numeric_types import (
+    native_complex_types,
+    native_integer_types,
+    native_numeric_types,
+)
 
 logger = logging.getLogger(__name__)
 inf = float('inf')
+_python_numeric_types = {int, float}
+
+
+def _as_native_numeric(val):
+    """Convert non-builtin real numeric scalars to native Python int or float.
+
+    Leaves native Python ``int`` and ``float`` untouched. Integer scalars
+    (such as ``numpy.int64`` or ``numpy.uint64``) are converted to Python
+    ``int`` to preserve exact precision above 2**53 and avoid fixed-width
+    overflow. Other real scalars (such as ``numpy.float64``/``numpy.float32``)
+    are converted to Python ``float``. Complex scalars raise ``TypeError``.
+    """
+    cls = val.__class__
+    if cls in _python_numeric_types:
+        return val
+    if cls in native_integer_types or (
+        isinstance(val, numbers.Integral) and not isinstance(val, bool)
+    ):
+        return int(val)
+    if cls in native_numeric_types:
+        return float(val)
+    if cls in native_complex_types or (
+        isinstance(val, numbers.Complex) and not isinstance(val, numbers.Real)
+    ):
+        raise TypeError(f"can't convert complex value to native real numeric: {val!r}")
+    return float(val)
+
+
+def _pow(x, y):
+    """Compute x**y, mapping float OverflowError to signed infinity."""
+    try:
+        return x**y
+    except OverflowError:
+        return -inf if (x < 0 and y % 2 == 1) else inf
 
 
 class _bool_flag:
@@ -64,6 +104,10 @@ def ineq(xl, xu, yl, yu, feasibility_tol):
     than `y`, `x` can not be less than `y`, or both.
 
     """
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
+    yl = _as_native_numeric(yl)
+    yu = _as_native_numeric(yu)
     ans = []
     if yl < xu - feasibility_tol:
         ans.append(_false)
@@ -84,6 +128,10 @@ def eq(xl, xu, yl, yu, feasibility_tol):
     `y`, `x` can not be equal to `y`, or both.
 
     """
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
+    yl = _as_native_numeric(yl)
+    yu = _as_native_numeric(yu)
     ans = []
     if (
         abs(xl - xu) > feasibility_tol
@@ -133,14 +181,26 @@ def if_(il, iu, tl, tu, fl, fu):
 
 
 def add(xl, xu, yl, yu):
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
+    yl = _as_native_numeric(yl)
+    yu = _as_native_numeric(yu)
     return xl + yl, xu + yu
 
 
 def sub(xl, xu, yl, yu):
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
+    yl = _as_native_numeric(yl)
+    yu = _as_native_numeric(yu)
     return xl - yu, xu - yl
 
 
 def mul(xl, xu, yl, yu):
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
+    yl = _as_native_numeric(yl)
+    yu = _as_native_numeric(yu)
     lb = inf
     ub = -inf
     for i in (xl * yl, xu * yu, xu * yl, xl * yu):
@@ -167,6 +227,8 @@ def inv(xl, xu, feasibility_tol):
     interval when xl is non-negative.
 
     """
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
     if xu - xl <= -feasibility_tol:
         raise InfeasibleConstraintException(
             f'lower bound is greater than upper bound in inv; xl: {xl}; xu: {xu}'
@@ -209,22 +271,26 @@ def power(xl, xu, yl, yu, feasibility_tol):
     """
     Compute bounds on x**y.
     """
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
+    yl = _as_native_numeric(yl)
+    yu = _as_native_numeric(yu)
     if xl > 0:
         # If x is always positive, things are simple. We only need to
         # worry about the sign of y.
         if yl < 0 < yu:
-            lb = min(xu**yl, xl**yu)
-            ub = max(xl**yl, xu**yu)
+            lb = min(_pow(xu, yl), _pow(xl, yu))
+            ub = max(_pow(xl, yl), _pow(xu, yu))
         elif yl >= 0:
-            lb = min(xl**yl, xl**yu)
-            ub = max(xu**yl, xu**yu)
+            lb = min(_pow(xl, yl), _pow(xl, yu))
+            ub = max(_pow(xu, yl), _pow(xu, yu))
         else:  # yu <= 0:
-            lb = min(xu**yl, xu**yu)
-            ub = max(xl**yl, xl**yu)
+            lb = min(_pow(xu, yl), _pow(xu, yu))
+            ub = max(_pow(xl, yl), _pow(xl, yu))
     elif xl == 0:
         if yl >= 0:
-            lb = min(xl**yl, xl**yu)
-            ub = max(xu**yl, xu**yu)
+            lb = min(_pow(xl, yl), _pow(xl, yu))
+            ub = max(_pow(xu, yl), _pow(xu, yu))
         elif yu <= 0:
             lb, ub = inv(
                 *power(xl, xu, *sub(0, 0, yl, yu), feasibility_tol), feasibility_tol
@@ -248,29 +314,29 @@ def power(xl, xu, yl, yu, feasibility_tol):
         if xu <= 0:
             if y < 0:
                 if y % 2 == 0:
-                    lb = xl**y
+                    lb = _pow(xl, y)
                     if xu == 0:
                         ub = inf
                     else:
-                        ub = xu**y
+                        ub = _pow(xu, y)
                 else:
                     if xu == 0:
                         lb = -inf
                         ub = inf
                     else:
-                        lb = xu**y
-                        ub = xl**y
+                        lb = _pow(xu, y)
+                        ub = _pow(xl, y)
             else:
                 if y % 2 == 0:
-                    lb = xu**y
-                    ub = xl**y
+                    lb = _pow(xu, y)
+                    ub = _pow(xl, y)
                 else:
-                    lb = xl**y
-                    ub = xu**y
+                    lb = _pow(xl, y)
+                    ub = _pow(xu, y)
         else:  # xu is positive
             if y < 0:
                 if y % 2 == 0:
-                    lb = min(xl**y, xu**y)
+                    lb = min(_pow(xl, y), _pow(xu, y))
                     ub = inf
                 else:
                     lb = -inf
@@ -279,10 +345,10 @@ def power(xl, xu, yl, yu, feasibility_tol):
                 if y % 2 == 0:
                     # xl is negative and xu is positive, so lb is 0
                     lb = 0
-                    ub = max(xl**y, xu**y)
+                    ub = max(_pow(xl, y), _pow(xu, y))
                 else:
-                    lb = xl**y
-                    ub = xu**y
+                    lb = _pow(xl, y)
+                    ub = _pow(xu, y)
     elif yl == yu:
         # the exponent has to be fractional, so x must be positive
         if xu < 0:
@@ -311,6 +377,12 @@ def _inverse_power1(zl, zu, yl, yu, orig_xl, orig_xu, feasibility_tol):
     several special cases. See the docs below.
 
     """
+    zl = _as_native_numeric(zl)
+    zu = _as_native_numeric(zu)
+    yl = _as_native_numeric(yl)
+    yu = _as_native_numeric(yu)
+    orig_xl = _as_native_numeric(orig_xl)
+    orig_xu = _as_native_numeric(orig_xu)
     xl, xu = log(zl, zu)
     xl, xu = div(xl, xu, yl, yu, feasibility_tol)
     xl, xu = exp(xl, xu)
@@ -460,6 +532,8 @@ def _inverse_power2(zl, zu, xl, xu, feasiblity_tol):
 
 
 def interval_abs(xl, xu):
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
     abs_xl = abs(xl)
     abs_xu = abs(xu)
     if xl <= 0 and 0 <= xu:
@@ -472,6 +546,8 @@ def interval_abs(xl, xu):
 
 
 def _inverse_abs(zl, zu):
+    zl = _as_native_numeric(zl)
+    zu = _as_native_numeric(zu)
     if zl < 0:
         zl = 0
     if zu < 0:
@@ -482,6 +558,8 @@ def _inverse_abs(zl, zu):
 
 
 def exp(xl, xu):
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
     try:
         lb = math.exp(xl)
     except OverflowError:
@@ -494,6 +572,8 @@ def exp(xl, xu):
 
 
 def log(xl, xu):
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
     if xl > 0:
         lb = math.log(xl)
     else:
@@ -506,6 +586,8 @@ def log(xl, xu):
 
 
 def log10(xl, xu):
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
     if xl > 0:
         lb = math.log10(xl)
     else:
@@ -537,6 +619,8 @@ def sin(xl, xu):
     # is still less than or equal to xu, then there is a minimum between
     # xl and xu. Thus the lb is -1. Otherwise, the minimum occurs at
     # either xl or xu
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
     if xl <= -inf or xu >= inf:
         return -1, 1
     pi = math.pi
@@ -581,6 +665,8 @@ def cos(xl, xu):
     # less than or equal to xu, then there is a minimum between xl and
     # xu. Thus the lb is -1. Otherwise, the minimum occurs at either xl
     # or xu
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
     if xl <= -inf or xu >= inf:
         return -1, 1
     pi = math.pi
@@ -625,6 +711,8 @@ def tan(xl, xu):
     # occurs at xu.  find the minimum value of i such that pi*i + pi/2
     # >= xl. Then round i up. If pi*i + pi/2 is still less than or equal
     # to xu, then there is an undefined point between xl and xu.
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
     if xl <= -inf or xu >= inf:
         return -inf, inf
     pi = math.pi
@@ -658,6 +746,10 @@ def asin(xl, xu, yl, yu, feasibility_tol):
     lb: float
     ub: float
     """
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
+    yl = _as_native_numeric(yl)
+    yu = _as_native_numeric(yu)
     if xl < -1:
         xl = -1
     if xu > 1:
@@ -773,6 +865,10 @@ def acos(xl, xu, yl, yu, feasibility_tol):
     lb: float
     ub: float
     """
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
+    yl = _as_native_numeric(yl)
+    yu = _as_native_numeric(yu)
     if xl < -1:
         xl = -1
     if xu > 1:
@@ -890,6 +986,10 @@ def atan(xl, xu, yl, yu):
     ub: float
     """
 
+    xl = _as_native_numeric(xl)
+    xu = _as_native_numeric(xu)
+    yl = _as_native_numeric(yl)
+    yu = _as_native_numeric(yu)
     pi = math.pi
 
     # tan goes to -inf and inf at every pi*i + pi/2 (integer i).
