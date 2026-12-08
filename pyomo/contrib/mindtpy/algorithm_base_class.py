@@ -57,10 +57,12 @@ from pyomo.contrib.gdpopt.solve_discrete_problem import (
 )
 from pyomo.contrib.gdpopt.convexity import model_is_not_certified_convex
 from pyomo.contrib.mindtpy.util import (
+    create_degree_repn_visitors,
     generate_norm1_objective_function,
     generate_norm2sq_objective_function,
     generate_norm_inf_objective_function,
     generate_lag_objective_function,
+    get_expression_degree,
     GurobiPersistent4MindtPy,
     setup_results_object,
     get_integer_solution,
@@ -643,10 +645,13 @@ class _MindtPyAlgorithm:
             util_block.grey_box_list = []
         util_block.linear_constraint_list = []
         util_block.nonlinear_constraint_list = []
+        util_block.constraint_degrees = ComponentMap()
         util_block.has_quadratic_constraints = False
         util_block.has_nonquadratic_constraints = False
+        repn_visitors = create_degree_repn_visitors()
         for c in util_block.constraint_list:
-            degree = c.body.polynomial_degree()
+            degree = get_expression_degree(c.body, repn_visitors)
+            util_block.constraint_degrees[c] = degree
             if degree in self.mip_constraint_polynomial_degree:
                 util_block.linear_constraint_list.append(c)
             else:
@@ -663,9 +668,9 @@ class _MindtPyAlgorithm:
         )
         util_block.objective_polynomial_degree = None
         if len(util_block.objective_list) == 1:
-            util_block.objective_polynomial_degree = util_block.objective_list[
-                0
-            ].expr.polynomial_degree()
+            util_block.objective_polynomial_degree = get_expression_degree(
+                util_block.objective_list[0].expr, repn_visitors
+            )
 
         # Identify the non-fixed variables in (potentially) active constraints and
         # objective functions
@@ -965,10 +970,21 @@ class _MindtPyAlgorithm:
         self.results.problem.sense = main_obj.sense
         self.objective_sense = main_obj.sense
 
+        repn_visitors = None
+        if (
+            len(util_block.objective_list) == 1
+            and util_block.objective_list[0] is main_obj
+            and hasattr(util_block, 'objective_polynomial_degree')
+        ):
+            main_obj_degree = util_block.objective_polynomial_degree
+        else:
+            repn_visitors = create_degree_repn_visitors()
+            main_obj_degree = get_expression_degree(main_obj.expr, repn_visitors)
+            util_block.objective_polynomial_degree = main_obj_degree
+
         # Move the objective to the constraints if it is nonlinear or move_objective is True.
         if (
-            main_obj.expr.polynomial_degree()
-            not in self.mip_objective_polynomial_degree
+            main_obj_degree not in self.mip_objective_polynomial_degree
             or config.move_objective
         ):
             if config.move_objective:
@@ -980,8 +996,7 @@ class _MindtPyAlgorithm:
             util_block.objective_value = VarList(domain=Reals, initialize=0)
             util_block.objective_constr = ConstraintList()
             if (
-                main_obj.expr.polynomial_degree()
-                not in self.mip_objective_polynomial_degree
+                main_obj_degree not in self.mip_objective_polynomial_degree
                 and config.partition_obj_nonlinear_terms
                 and main_obj.expr.__class__ is EXPR.SumExpression
             ):
@@ -1020,7 +1035,7 @@ class _MindtPyAlgorithm:
                             config.use_mcpp,
                             main_obj.sense,
                         )
-                else:
+                elif nonlinear_subexpr is not None:
                     epigraph_reformulation(
                         nonlinear_subexpr,
                         util_block.objective_value,
@@ -1042,10 +1057,8 @@ class _MindtPyAlgorithm:
                 expr=sum(util_block.objective_value[:]), sense=main_obj.sense
             )
 
-            if (
-                main_obj.expr.polynomial_degree()
-                not in self.mip_objective_polynomial_degree
-                or (config.move_objective and update_var_con_list)
+            if main_obj_degree not in self.mip_objective_polynomial_degree or (
+                config.move_objective and update_var_con_list
             ):
                 util_block.variable_list.extend(util_block.objective_value[:])
                 util_block.continuous_variable_list.extend(
@@ -1053,11 +1066,14 @@ class _MindtPyAlgorithm:
                 )
                 util_block.constraint_list.extend(util_block.objective_constr[:])
                 util_block.objective_list.append(util_block.objective)
+                if not hasattr(util_block, 'constraint_degrees'):
+                    util_block.constraint_degrees = ComponentMap()
+                if repn_visitors is None and util_block.objective_constr:
+                    repn_visitors = create_degree_repn_visitors()
                 for constr in util_block.objective_constr[:]:
-                    if (
-                        constr.body.polynomial_degree()
-                        in self.mip_constraint_polynomial_degree
-                    ):
+                    constr_degree = get_expression_degree(constr.body, repn_visitors)
+                    util_block.constraint_degrees[constr] = constr_degree
+                    if constr_degree in self.mip_constraint_polynomial_degree:
                         util_block.linear_constraint_list.append(constr)
                     else:
                         util_block.nonlinear_constraint_list.append(constr)
@@ -1079,7 +1095,7 @@ class _MindtPyAlgorithm:
         self._temporary_original_objective_name = dummy_name
         self._original_model_num_active_objectives = objective_count
         # if the objective function is a constant, dual bound constraint is not added.
-        if obj.expr.polynomial_degree() == 0:
+        if get_expression_degree(obj.expr) == 0:
             config.logger.info(
                 'The model has a constant objecitive function. use_dual_bound is set to False.'
             )
@@ -1191,7 +1207,7 @@ class _MindtPyAlgorithm:
         if (
             subprob_terminate_cond == tc.infeasible
             and config.partition_obj_nonlinear_terms
-            and self.rnlp.MindtPy_utils.objective_list[0].expr.polynomial_degree()
+            and MindtPy.objective_polynomial_degree
             not in self.mip_objective_polynomial_degree
         ):
             config.logger.info(
@@ -2401,9 +2417,8 @@ class _MindtPyAlgorithm:
         config = self.config
         MindtPy = self.mip.MindtPy_utils
 
-        for c in MindtPy.constraint_list:
-            if c.body.polynomial_degree() not in self.mip_constraint_polynomial_degree:
-                c.deactivate()
+        for c in MindtPy.nonlinear_constraint_list:
+            c.deactivate()
 
         MindtPy.cuts.activate()
 
@@ -2450,9 +2465,8 @@ class _MindtPyAlgorithm:
         """Set up main problem for Feasibility Pump method."""
         MindtPy = self.mip.MindtPy_utils
 
-        for c in MindtPy.constraint_list:
-            if c.body.polynomial_degree() not in self.mip_constraint_polynomial_degree:
-                c.deactivate()
+        for c in MindtPy.nonlinear_constraint_list:
+            c.deactivate()
 
         MindtPy.cuts.activate()
         MindtPy.del_component('mip_obj')
@@ -2475,9 +2489,8 @@ class _MindtPyAlgorithm:
         config = self.config
         MindtPy = self.mip.MindtPy_utils
 
-        for c in MindtPy.constraint_list:
-            if c.body.polynomial_degree() not in self.mip_constraint_polynomial_degree:
-                c.deactivate()
+        for c in MindtPy.nonlinear_constraint_list:
+            c.deactivate()
 
         MindtPy.cuts.activate()
 
@@ -2492,10 +2505,7 @@ class _MindtPyAlgorithm:
         # The epigraph constraint is very "flat" for branching rules.
         # In ROA, if the objective function is linear(or quadratic when quadratic_strategy = 1 or 2), the original objective function is used in the MIP problem.
         # In the MIP projection problem, we need to reactivate the epigraph constraint(objective_constr).
-        if (
-            MindtPy.objective_list[0].expr.polynomial_degree()
-            in self.mip_objective_polynomial_degree
-        ):
+        if MindtPy.objective_polynomial_degree in self.mip_objective_polynomial_degree:
             MindtPy.objective_constr.activate()
         if config.add_regularization == 'level_L1':
             MindtPy.roa_proj_mip_obj = generate_norm1_objective_function(
