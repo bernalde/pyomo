@@ -16,7 +16,7 @@ from pyomo.contrib.fbbt.fbbt import fbbt
 from pyomo.contrib.gdpopt.util import (
     SuppressInfeasibleWarning,
     _DoNothing,
-    get_main_elapsed_time,
+    apply_solver_time_limit,
 )
 from pyomo.core import Objective, Constraint
 from pyomo.opt import SolutionStatus, SolverFactory
@@ -75,16 +75,7 @@ def solve_MILP_discrete_problem(util_block, solver, config):
 
     with SuppressInfeasibleWarning():
         mip_args = dict(config.mip_solver_args)
-        if config.time_limit:
-            elapsed = get_main_elapsed_time(timing)
-            remaining = max(config.time_limit - elapsed, 1)
-            if config.mip_solver == 'gams':
-                mip_args['add_options'] = mip_args.get('add_options', [])
-                mip_args['add_options'].append('option reslim=%s;' % remaining)
-            elif config.mip_solver == 'multisolve':
-                mip_args['time_limit'] = min(
-                    mip_args.get('time_limit', float('inf')), remaining
-                )
+        apply_solver_time_limit(config.mip_solver, mip_args, timing, config.time_limit)
         results = SolverFactory(config.mip_solver).solve(m, **mip_args)
 
     config.call_after_discrete_problem_solve(solver, m, util_block)

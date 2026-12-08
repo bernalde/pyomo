@@ -38,9 +38,9 @@ from pyomo.contrib.gdpopt.config_options import (
 from pyomo.contrib.gdpopt.nlp_initialization import restore_vars_to_original_values
 from pyomo.contrib.gdpopt.solve_subproblem import detect_unfixed_discrete_vars
 from pyomo.contrib.gdpopt.util import (
+    apply_solver_time_limit,
     copy_var_list_values,
     SuppressInfeasibleWarning,
-    get_main_elapsed_time,
 )
 from pyomo.contrib.satsolver.satsolver import satisfiable
 from pyomo.core import minimize, Suffix, Constraint, TransformationFactory
@@ -466,11 +466,10 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
 
     def _apply_rnGDP_subproblem_time_limit(self, solver_name, solver_args, config):
         """Apply the remaining GAMS time limit to this solve's arguments."""
-        if config.time_limit and solver_name == 'gams':
-            elapsed = get_main_elapsed_time(self.timing)
-            remaining = max(config.time_limit - elapsed, 1)
-            solver_args['add_options'] = list(solver_args.get('add_options', []))
-            solver_args['add_options'].append('option reslim=%s;' % remaining)
+        if solver_name == 'gams':
+            apply_solver_time_limit(
+                solver_name, solver_args, self.timing, config.time_limit
+            )
 
     def _solve_rnGDP_subproblem(self, model, config):
         subproblem = TransformationFactory('gdp.bigm').create_using(model)
