@@ -9,6 +9,8 @@
 
 from collections import namedtuple
 from heapq import heappush, heappop
+from math import isfinite
+from numbers import Real
 
 
 from pyomo.common.collections import ComponentMap
@@ -36,14 +38,26 @@ from pyomo.contrib.gdpopt.config_options import (
     _add_nlp_solve_configs,
 )
 from pyomo.contrib.gdpopt.nlp_initialization import restore_vars_to_original_values
-from pyomo.contrib.gdpopt.solve_subproblem import detect_unfixed_discrete_vars
+from pyomo.contrib.gdpopt.solve_subproblem import (
+    _normalize_solver_message,
+    _subproblem_requires_feasibility_check,
+    detect_unfixed_discrete_vars,
+)
 from pyomo.contrib.gdpopt.util import (
     copy_var_list_values,
+    is_feasible,
     SuppressInfeasibleWarning,
     get_main_elapsed_time,
 )
 from pyomo.contrib.satsolver.satsolver import satisfiable
-from pyomo.core import minimize, Suffix, Constraint, TransformationFactory
+from pyomo.core import (
+    Constraint,
+    minimize,
+    Objective,
+    Suffix,
+    TransformationFactory,
+    value,
+)
 from pyomo.opt import SolverFactory, SolverStatus
 from pyomo.opt import TerminationCondition as tc
 
@@ -108,6 +122,7 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
     _add_BB_configs(CONFIG)
 
     algorithm = 'LBB'
+    _unsolved_leaf_encountered = False
 
     # Override solve() to customize the docstring for this solver
     @document_kwargs_from_configdict(CONFIG, doc=_GDPoptAlgorithm.solve.__doc__)
@@ -216,6 +231,7 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
         # Set up the priority queue
         queue = self.bb_queue = []
         self.created_nodes = 0
+        self._unsolved_leaf_encountered = False
         unbranched_disjunction_indices = [
             i
             for i, disjunction in enumerate(root_util_blk.disjunction_list)
@@ -248,15 +264,20 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
             # Check time limit
             if self.reached_time_limit(config):
                 no_feasible_soln = float('inf')
+                effective_lb = (
+                    float('-inf')
+                    if self._unsolved_leaf_encountered
+                    else node_data.obj_lb
+                )
                 self.LB = (
-                    node_data.obj_lb
+                    effective_lb
                     if self.objective_sense == minimize
                     else -no_feasible_soln
                 )
                 self.UB = (
                     no_feasible_soln
                     if self.objective_sense == minimize
-                    else -node_data.obj_lb
+                    else -effective_lb
                 )
                 config.logger.info(
                     'Final bound values: LB: {}  UB: {}'.format(self.LB, self.UB)
@@ -286,6 +307,22 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
             ):
                 # We have reached a leaf node, or the best available node is
                 # infeasible.
+                self.iteration = self.explored_nodes
+                if node_data.obj_lb == float('inf'):
+                    self.LB = (
+                        float('-inf')
+                        if self._unsolved_leaf_encountered
+                        else float('inf')
+                    )
+                    self.UB = float('inf')
+                    if self.objective_sense != minimize:
+                        self.LB, self.UB = -self.UB, -self.LB
+                    self.pyomo_results.solver.termination_condition = (
+                        tc.noSolution
+                        if self._unsolved_leaf_encountered
+                        else tc.infeasible
+                    )
+                    return self._get_final_pyomo_results_object()
 
                 # Update the incumbent and put it in the original model
                 self.update_incumbent(
@@ -293,21 +330,25 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
                 )
                 self._transfer_incumbent_to_original_model(config.logger)
 
+                effective_lb = (
+                    float('-inf')
+                    if self._unsolved_leaf_encountered
+                    else node_data.obj_lb
+                )
                 self.LB = (
-                    node_data.obj_lb
+                    effective_lb
                     if self.objective_sense == minimize
                     else -node_data.obj_ub
                 )
                 self.UB = (
                     node_data.obj_ub
                     if self.objective_sense == minimize
-                    else -node_data.obj_lb
+                    else -effective_lb
                 )
-                self.iteration = self.explored_nodes
-                if node_data.obj_lb == float('inf'):
-                    self.pyomo_results.solver.termination_condition = tc.infeasible
-                elif node_data.obj_ub == float('-inf'):
+                if node_data.obj_ub == float('-inf'):
                     self.pyomo_results.solver.termination_condition = tc.unbounded
+                elif self._unsolved_leaf_encountered:
+                    self.pyomo_results.solver.termination_condition = tc.feasible
                 else:
                     self.pyomo_results.solver.termination_condition = tc.optimal
                 return self._get_final_pyomo_results_object()
@@ -432,7 +473,11 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
                 node_data.num_unbranched_disjunctions,
             )
         )
-        new_lb, new_ub = self._solve_rnGDP_subproblem(node_model, config)
+        new_lb, new_ub = self._solve_rnGDP_subproblem(
+            node_model, config, is_leaf=(node_data.num_unbranched_disjunctions == 0)
+        )
+        if new_ub != float('-inf'):
+            new_lb = max(node_data.obj_lb, new_lb)
         new_node_data = node_data._replace(
             obj_lb=new_lb, obj_ub=new_ub, is_evaluated=True
         )
@@ -472,7 +517,35 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
             solver_args['add_options'] = list(solver_args.get('add_options', []))
             solver_args['add_options'].append('option reslim=%s;' % remaining)
 
-    def _solve_rnGDP_subproblem(self, model, config):
+    @staticmethod
+    def _normalize_bound(bound, default):
+        if isinstance(bound, Real) and not isinstance(bound, bool):
+            val = float(bound)
+            if isfinite(val) or val == float('inf') or val == float('-inf'):
+                return val
+        return default
+
+    def _extract_subproblem_bounds(self, result, subproblem, obj_sense_correction):
+        """Return sign-corrected ``(lb, ub)`` in minimize orientation safely."""
+        if not obj_sense_correction:
+            lb = self._normalize_bound(result.problem.lower_bound, float('-inf'))
+            ub = self._normalize_bound(result.problem.upper_bound, float('inf'))
+        else:
+            lb = -self._normalize_bound(result.problem.upper_bound, float('inf'))
+            ub = -self._normalize_bound(result.problem.lower_bound, float('-inf'))
+        if not isfinite(ub):
+            obj = next(subproblem.component_data_objects(Objective, active=True), None)
+            if obj is not None:
+                obj_val = value(obj, exception=False)
+                if (
+                    isinstance(obj_val, Real)
+                    and not isinstance(obj_val, bool)
+                    and isfinite(obj_val)
+                ):
+                    ub = float(obj_val) if not obj_sense_correction else -float(obj_val)
+        return lb, ub
+
+    def _solve_rnGDP_subproblem(self, model, config, is_leaf=True):
         subproblem = TransformationFactory('gdp.bigm').create_using(model)
         obj_sense_correction = self.objective_sense != minimize
         model_utils = model.component(self.original_util_block.name)
@@ -496,37 +569,70 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
             self._apply_rnGDP_subproblem_time_limit(solver_name, solver_args, config)
             result = SolverFactory(solver_name).solve(subproblem, **solver_args)
         term_cond = result.solver.termination_condition
-        if term_cond == tc.optimal:
-            assert result.solver.status is SolverStatus.ok
-            lb = (
-                result.problem.lower_bound
-                if not obj_sense_correction
-                else -result.problem.upper_bound
+        if term_cond in (
+            tc.optimal,
+            tc.globallyOptimal,
+            tc.locallyOptimal,
+            tc.feasible,
+            tc.maxIterations,
+            tc.maxTimeLimit,
+            tc.maxEvaluations,
+        ):
+            solver_status = getattr(result.solver, 'status', None)
+            if solver_status == SolverStatus.error:
+                config.logger.warning(
+                    "LBB node subproblem solver returned %s with status=%s "
+                    "(message=%r). Ignoring solution."
+                    % (term_cond, solver_status, _normalize_solver_message(result))
+                )
+                if is_leaf:
+                    self._unsolved_leaf_encountered = True
+                    return float('inf'), float('inf')
+                return float('-inf'), float('inf')
+            requires_check = _subproblem_requires_feasibility_check(result, term_cond)
+            if requires_check and not is_feasible(subproblem, config):
+                config.logger.warning(
+                    "LBB node subproblem solver returned %s (status=%s, "
+                    "message=%r), but solution violates configured tolerances "
+                    "(constraint_tolerance=%s, variable_tolerance=%s). "
+                    "Ignoring infeasible solution."
+                    % (
+                        term_cond,
+                        solver_status,
+                        _normalize_solver_message(result),
+                        config.constraint_tolerance,
+                        config.variable_tolerance,
+                    )
+                )
+                if is_leaf:
+                    self._unsolved_leaf_encountered = True
+                    return float('inf'), float('inf')
+                return float('-inf'), float('inf')
+            if not requires_check:
+                assert solver_status == SolverStatus.ok
+            lb, ub = self._extract_subproblem_bounds(
+                result, subproblem, obj_sense_correction
             )
-            ub = (
-                result.problem.upper_bound
-                if not obj_sense_correction
-                else -result.problem.lower_bound
+            limit_or_degraded = requires_check or term_cond in (
+                tc.maxIterations,
+                tc.maxTimeLimit,
+                tc.maxEvaluations,
+                tc.feasible,
             )
-            copy_var_list_values(
-                from_list=subprob_utils.algebraic_variable_list,
-                to_list=model_utils.algebraic_variable_list,
-                config=config,
-            )
-            return lb, ub
-        elif term_cond == tc.locallyOptimal or term_cond == tc.feasible:
-            assert result.solver.status is SolverStatus.ok
-            lb = (
-                result.problem.lower_bound
-                if not obj_sense_correction
-                else -result.problem.upper_bound
-            )
-            ub = (
-                result.problem.upper_bound
-                if not obj_sense_correction
-                else -result.problem.lower_bound
-            )
-            # TODO handle LB absent
+            if is_leaf:
+                if (
+                    limit_or_degraded
+                    or not isfinite(lb)
+                    or not isfinite(ub)
+                    or lb < ub - config.bound_tolerance
+                ):
+                    self._unsolved_leaf_encountered = True
+                    if isfinite(ub):
+                        lb = ub
+                    else:
+                        return float('inf'), float('inf')
+            elif limit_or_degraded:
+                lb = float('-inf')
             copy_var_list_values(
                 from_list=subprob_utils.algebraic_variable_list,
                 to_list=model_utils.algebraic_variable_list,
@@ -581,25 +687,43 @@ class GDP_LBB_Solver(_GDPoptAlgorithm):
             self._apply_rnGDP_subproblem_time_limit(solver_name, solver_args, config)
             result = SolverFactory(solver_name).solve(subproblem, **solver_args)
         term_cond = result.solver.termination_condition
-        if term_cond == tc.optimal:
-            assert result.solver.status is SolverStatus.ok
-            ub = (
-                result.problem.upper_bound
-                if not obj_sense_correction
-                else -result.problem.lower_bound
-            )
-            copy_var_list_values(
-                from_list=subprob_utils.algebraic_variable_list,
-                to_list=model_utils.algebraic_variable_list,
-                config=config,
-            )
-            return float('-inf'), ub
-        elif term_cond == tc.locallyOptimal or term_cond == tc.feasible:
-            assert result.solver.status is SolverStatus.ok
-            ub = (
-                result.problem.upper_bound
-                if not obj_sense_correction
-                else -result.problem.lower_bound
+        if term_cond in (
+            tc.optimal,
+            tc.globallyOptimal,
+            tc.locallyOptimal,
+            tc.feasible,
+            tc.maxIterations,
+            tc.maxTimeLimit,
+            tc.maxEvaluations,
+        ):
+            solver_status = getattr(result.solver, 'status', None)
+            if solver_status == SolverStatus.error:
+                config.logger.warning(
+                    "LBB local screening subproblem solver returned %s with "
+                    "status=%s (message=%r). Ignoring solution."
+                    % (term_cond, solver_status, _normalize_solver_message(result))
+                )
+                return float('-inf'), float('inf')
+            requires_check = _subproblem_requires_feasibility_check(result, term_cond)
+            if requires_check and not is_feasible(subproblem, config):
+                config.logger.warning(
+                    "LBB local screening subproblem solver returned %s "
+                    "(status=%s, message=%r), but solution violates "
+                    "configured tolerances (constraint_tolerance=%s, "
+                    "variable_tolerance=%s). Ignoring infeasible solution."
+                    % (
+                        term_cond,
+                        solver_status,
+                        _normalize_solver_message(result),
+                        config.constraint_tolerance,
+                        config.variable_tolerance,
+                    )
+                )
+                return float('-inf'), float('inf')
+            if not requires_check:
+                assert solver_status == SolverStatus.ok
+            _, ub = self._extract_subproblem_bounds(
+                result, subproblem, obj_sense_correction
             )
             copy_var_list_values(
                 from_list=subprob_utils.algebraic_variable_list,
