@@ -551,7 +551,14 @@ def _add_ldsda_configs(CONFIG):
     )
     CONFIG.declare(
         "starting_point",
-        ConfigValue(default=None, description="The value list of external variables."),
+        ConfigValue(
+            default=None,
+            description=(
+                "The value list of external variables. If not provided, an "
+                "initial point is inferred from the current Boolean variable "
+                "values (defaulting to each external variable's lower bound)."
+            ),
+        ),
     )
     CONFIG.declare(
         "logical_constraint_list",
@@ -561,7 +568,9 @@ def _add_ldsda_configs(CONFIG):
             description="""
             The list of logical constraints to be reformulated into external variables.
             The logical constraints should be in the same order of provided starting point.
-            The provided logical constraints should be ExactlyExpressions.""",
+            The provided logical constraints should be ExactlyExpressions.
+            If neither logical_constraint_list nor disjunction_list is provided,
+            external variables are detected automatically from the model.""",
         ),
     )
     CONFIG.declare(
@@ -572,6 +581,8 @@ def _add_ldsda_configs(CONFIG):
             description="""
             The list of disjunctions to be reformulated into external variables.
             The disjunctions should be in the same order of provided starting point.
+            If neither logical_constraint_list nor disjunction_list is provided,
+            external variables are detected automatically from the model.
             """,
         ),
     )
