@@ -10,9 +10,12 @@
 from collections import namedtuple
 import enum
 import itertools as it
+from numbers import Integral
 import traceback
+from pyomo.common.collections import ComponentSet
 from pyomo.common.config import document_kwargs_from_configdict
 from pyomo.common.errors import InfeasibleConstraintException
+from pyomo.common.numeric_types import native_logical_types
 from pyomo.contrib.fbbt.fbbt import fbbt
 from pyomo.contrib.gdpopt.algorithm_base_class import _GDPoptAlgorithm
 from pyomo.contrib.gdpopt.create_oa_subproblems import (
@@ -33,7 +36,19 @@ from pyomo.contrib.gdpopt.config_options import (
 from pyomo.contrib.gdpopt.nlp_initialization import restore_vars_to_original_values
 from pyomo.contrib.gdpopt.util import SuppressInfeasibleWarning, get_main_elapsed_time
 from pyomo.contrib.satsolver.satsolver import satisfiable
-from pyomo.core import minimize, Suffix, TransformationFactory, Objective, value
+from pyomo.core import (
+    Block,
+    LogicalConstraint,
+    Objective,
+    SortComponents,
+    Suffix,
+    TransformationFactory,
+    minimize,
+    value,
+)
+from pyomo.core.base.boolean_var import BooleanVarData
+from pyomo.core.expr.numvalue import is_fixed
+from pyomo.gdp import Disjunction
 from pyomo.opt import SolverFactory
 from pyomo.opt import TerminationCondition as tc
 from pyomo.core.expr.logical_expr import ExactlyExpression
@@ -157,7 +172,9 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
             '{:>9}   {:>15}   {:>20}   {:>11.5f}   {:>11.5f}   {:>8.2%}   {:>7.2f}  {}'
         )
         self.best_direction = None
-        self.current_point = tuple(config.starting_point)
+        if config.starting_point is not None:
+            config.starting_point = tuple(config.starting_point)
+        self.current_point = config.starting_point
         self.explored_point_set = set()
 
         # Create utility block on the original model so that we will be able to
@@ -174,10 +191,25 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         self.working_model_util_block = self.working_model.find_component(util_block)
 
         add_disjunction_list(self.working_model_util_block)
+        # Collect active top-level logical constraints before logical_to_linear
+        # deactivates them so external variables can be auto-detected if needed.
+        if config.logical_constraint_list is None and config.disjunction_list is None:
+            self.working_model_util_block.auto_logical_constraint_list = list(
+                self.working_model.component_data_objects(
+                    ctype=LogicalConstraint,
+                    active=True,
+                    descend_into=Block,
+                    sort=SortComponents.deterministic,
+                )
+            )
         TransformationFactory('core.logical_to_linear').apply_to(self.working_model)
         # Now that logical_to_disjunctive has been called.
         add_transformed_boolean_variable_list(self.working_model_util_block)
-        self.get_external_information(self.working_model_util_block, config)
+        try:
+            self.get_external_information(self.working_model_util_block, config)
+        finally:
+            if hasattr(self.working_model_util_block, 'auto_logical_constraint_list'):
+                delattr(self.working_model_util_block, 'auto_logical_constraint_list')
         self.directions = self._get_directions(
             self.number_of_external_variables, config
         )
@@ -279,13 +311,202 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
                 primal_bound = None
         return primal_improved, primal_bound
 
+    @staticmethod
+    def _extract_exactly_one_vars(constraint, strict=False):
+        """
+        Validate an ``Exactly(1, ...)`` ``LogicalConstraint`` over one or more
+        distinct ``BooleanVarData`` arguments and return its Boolean variable
+        tuple. When ``strict`` is False, returns ``None`` for ineligible
+        constraints; when ``strict`` is True, raises ``ValueError``.
+        """
+        if not isinstance(constraint.body, ExactlyExpression):
+            if strict:
+                raise ValueError(
+                    "The logical_constraint_list config should be a list of "
+                    "ExactlyExpression logical constraints."
+                )
+            return None
+        # TODO: in the first version, we don't support more than one exactly constraint.
+        if constraint.body.nargs() < 1 or not is_fixed(constraint.body.args[0]):
+            if strict:
+                raise ValueError("The function only works for exactly_number = 1")
+            return None
+        exactly_number = value(constraint.body.args[0], exception=False)
+        if type(exactly_number) in native_logical_types or exactly_number != 1:
+            if strict:
+                raise ValueError("The function only works for exactly_number = 1")
+            return None
+        bool_vars = constraint.body.args[1:]
+        if not bool_vars or not all(isinstance(b, BooleanVarData) for b in bool_vars):
+            if strict:
+                raise ValueError(
+                    "The logical_constraint_list config should contain "
+                    "ExactlyExpression constraints over one or more BooleanVar "
+                    "arguments."
+                )
+            return None
+        if len(ComponentSet(bool_vars)) != len(bool_vars):
+            if strict:
+                raise ValueError(
+                    "The logical_constraint_list config should contain "
+                    "ExactlyExpression constraints over distinct BooleanVar "
+                    "arguments."
+                )
+            return None
+        return bool_vars
+
+    def _detect_external_var_sources(self, util_block):
+        """
+        Automatically detect external-variable sources when neither
+        ``logical_constraint_list`` nor ``disjunction_list`` is specified.
+
+        Uses a disjunctions-first policy: selects active top-level XOR
+        ``Disjunction`` components with at least one active ``Disjunct``
+        (deduplicated by active indicator set in deterministic order), and
+        falls back to disjoint active top-level ``Exactly(1, ...)``
+        ``LogicalConstraint`` components when no top-level XOR disjunctions
+        exist (models without disjunctions enter LDSDA when algebraic discrete
+        variables are present). Pass ``logical_constraint_list`` explicitly for
+        custom higher-level reformulations alongside disjunctions.
+        """
+        model = util_block.parent_block()
+
+        top_disjunctions = []
+        seen_disj_sets = []
+        selected_disj_vars = ComponentSet()
+        for disj in model.component_data_objects(
+            ctype=Disjunction,
+            active=True,
+            descend_into=Block,
+            sort=SortComponents.deterministic,
+        ):
+            if not disj.xor:
+                continue
+            active_disjuncts = [d for d in disj.disjuncts if d.active]
+            if not active_disjuncts:
+                continue
+            active_indicator_vars = [d.indicator_var for d in active_disjuncts]
+            active_indicator_set = ComponentSet(active_indicator_vars)
+            if len(active_indicator_set) != len(active_indicator_vars):
+                continue
+            if any(active_indicator_set == prev_set for prev_set in seen_disj_sets):
+                continue
+            if not active_indicator_set.isdisjoint(selected_disj_vars):
+                raise ValueError(
+                    "Could not automatically detect external variables because "
+                    "active top-level XOR Disjunctions share indicator variables. "
+                    "Provide disjunction_list explicitly."
+                )
+            top_disjunctions.append(disj)
+            seen_disj_sets.append(active_indicator_set)
+            selected_disj_vars.update(active_indicator_set)
+
+        if top_disjunctions:
+            return [], top_disjunctions
+
+        if hasattr(util_block, 'auto_logical_constraint_list'):
+            candidate_lcs = util_block.auto_logical_constraint_list
+        else:
+            candidate_lcs = list(
+                model.component_data_objects(
+                    ctype=LogicalConstraint,
+                    active=True,
+                    descend_into=Block,
+                    sort=SortComponents.deterministic,
+                )
+            )
+
+        exact_one_lcs = []
+        seen_exact_sets = []
+        selected_exact_vars = ComponentSet()
+        for c in candidate_lcs:
+            bool_vars = self._extract_exactly_one_vars(c, strict=False)
+            if bool_vars is None:
+                continue
+            var_set = ComponentSet(bool_vars)
+            if any(var_set == prev_set for prev_set in seen_exact_sets):
+                continue
+            if not var_set.isdisjoint(selected_exact_vars):
+                raise ValueError(
+                    "Could not automatically detect external variables because "
+                    "active Exactly(1, ...) LogicalConstraints share Boolean "
+                    "variables. Provide logical_constraint_list explicitly."
+                )
+            seen_exact_sets.append(var_set)
+            selected_exact_vars.update(var_set)
+            exact_one_lcs.append(c)
+
+        if exact_one_lcs:
+            return exact_one_lcs, []
+
+        raise ValueError(
+            "Could not automatically detect external variables from the model: "
+            "no active top-level XOR Disjunction or Exactly(1, ...) "
+            "LogicalConstraint was found. Provide disjunction_list or "
+            "logical_constraint_list explicitly."
+        )
+
+    def _infer_starting_point(self, external_var_info_list, config):
+        """
+        Infer a 1-based starting point when ``starting_point`` is ``None``.
+
+        For each group, prefers a unique fixed-``True`` Boolean (or associated
+        binary fixed near ``1`` when the Boolean value is ``None``), then a
+        unique ``True`` evaluation (Boolean first, then associated binary
+        within ``config.integer_tolerance``), then the first entry not fixed to
+        ``False`` (or associated binary fixed near ``0``), falling back to
+        ``LB``.
+        """
+        int_tol = config.integer_tolerance
+        inferred_point = []
+        for external_var_info in external_var_info_list:
+            fixed_true_indices = []
+            true_indices = []
+            first_not_fixed_false = None
+            for idx, boolean_var in enumerate(external_var_info.Boolean_vars):
+                bval = value(boolean_var, exception=False)
+                is_fixed_true = boolean_var.fixed and bval is True
+                is_fixed_false = boolean_var.fixed and bval is False
+                if bval is None:
+                    binary_var = boolean_var.get_associated_binary()
+                    if binary_var is not None:
+                        bin_val = value(binary_var, exception=False)
+                        if bin_val is not None:
+                            if abs(bin_val - 1.0) <= int_tol:
+                                bval = True
+                                if binary_var.fixed:
+                                    is_fixed_true = True
+                            elif binary_var.fixed and abs(bin_val) <= int_tol:
+                                is_fixed_false = True
+                if is_fixed_true:
+                    fixed_true_indices.append(idx + 1)
+                if bval is True:
+                    true_indices.append(idx + 1)
+                if first_not_fixed_false is None and not is_fixed_false:
+                    first_not_fixed_false = idx + 1
+            if len(fixed_true_indices) == 1:
+                inferred_point.append(fixed_true_indices[0])
+            elif len(true_indices) == 1:
+                inferred_point.append(true_indices[0])
+            elif first_not_fixed_false is not None:
+                inferred_point.append(first_not_fixed_false)
+            else:
+                inferred_point.append(external_var_info.LB)
+        return tuple(inferred_point)
+
     def get_external_information(self, util_block, config):
         """
         Extract information from the model to perform the reformulation with external variables.
 
-        Identifies logical constraints (specifically `ExactlyExpression`) or
+        Identifies logical constraints (specifically ``ExactlyExpression``) or
         disjunctions to map them to external integer variables used for the
-        discrete search.
+        discrete search. When neither ``logical_constraint_list`` nor
+        ``disjunction_list`` is specified, external variables are detected
+        automatically from top-level active XOR disjunctions, falling back to
+        disjoint top-level active ``Exactly(1, ...)`` logical constraints when
+        no top-level XOR disjunctions exist. When ``starting_point`` is
+        ``None``, an initial point is inferred from the current Boolean variable
+        values (defaulting to each external variable's lower bound).
 
         Parameters
         ----------
@@ -297,65 +518,80 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         Raises
         ------
         ValueError
-            If a logical constraint is not an `ExactlyExpression`.
-            If an `Exactly(N)` constraint has N > 1.
-            If the length of the starting point does not match the number of
-            external variables derived.
+            If a logical constraint is not an ``ExactlyExpression`` over one or
+            more ``BooleanVar`` arguments.
+            If an ``Exactly(N, ...)`` constraint does not have fixed ``N = 1``.
+            If a disjunction contains no disjuncts.
+            If auto-detection finds no eligible external variable sources.
+            If ``starting_point`` does not match the number of external
+            variables or contains non-integer / out-of-bounds entries.
         """
         util_block.external_var_info_list = []
-        model = util_block.parent_block()
         reformulation_summary = []
-        # Identify the variables that can be reformulated by performing a loop over logical constraints
-        # TODO: we can automatically find all Exactly logical constraints in the model.
-        # However, we cannot link the starting point and the logical constraint.
-        # for c in util_block.logical_constraint_list:
-        #     if isinstance(c.body, ExactlyExpression):
-        if config.logical_constraint_list is not None:
-            for c in util_block.config_logical_constraint_list:
-                if not isinstance(c.body, ExactlyExpression):
-                    raise ValueError(
-                        "The logical_constraint_list config should be a list of ExactlyExpression logical constraints."
-                    )
-                # TODO: in the first version, we don't support more than one exactly constraint.
-                exactly_number = c.body.args[0]
-                if exactly_number > 1:
-                    raise ValueError("The function only works for exactly_number = 1")
-                sorted_boolean_var_list = c.body.args[1:]
-                util_block.external_var_info_list.append(
-                    ExternalVarInfo(
-                        exactly_number=1,
-                        Boolean_vars=sorted_boolean_var_list,
-                        UB=len(sorted_boolean_var_list),
-                        LB=1,
-                    )
+
+        auto_detected = (
+            config.logical_constraint_list is None and config.disjunction_list is None
+        )
+        if auto_detected:
+            logical_constraints, disjunctions = self._detect_external_var_sources(
+                util_block
+            )
+            if logical_constraints:
+                config.logger.info(
+                    f"Automatically detected {len(logical_constraints)} logical "
+                    "constraint(s) for external variable reformulation."
                 )
-                reformulation_summary.append(
-                    [
-                        1,
-                        len(sorted_boolean_var_list),
-                        [boolean_var.name for boolean_var in sorted_boolean_var_list],
-                    ]
+            else:
+                config.logger.info(
+                    f"Automatically detected {len(disjunctions)} disjunction(s) "
+                    "for external variable reformulation."
                 )
-        if config.disjunction_list is not None:
-            for disjunction in util_block.config_disjunction_list:
-                sorted_boolean_var_list = [
-                    disjunct.indicator_var for disjunct in disjunction.disjuncts
+        else:
+            logical_constraints = (
+                util_block.config_logical_constraint_list
+                if config.logical_constraint_list is not None
+                else []
+            )
+            disjunctions = (
+                util_block.config_disjunction_list
+                if config.disjunction_list is not None
+                else []
+            )
+
+        boolean_var_groups = [
+            self._extract_exactly_one_vars(c, strict=True) for c in logical_constraints
+        ]
+        for disjunction in disjunctions:
+            disjuncts = (
+                [d for d in disjunction.disjuncts if d.active]
+                if auto_detected
+                else list(disjunction.disjuncts)
+            )
+            if not disjuncts:
+                raise ValueError(
+                    f"Disjunction '{disjunction.name}' does not contain any disjuncts."
+                )
+            boolean_var_groups.append(
+                [disjunct.indicator_var for disjunct in disjuncts]
+            )
+
+        for sorted_boolean_var_list in boolean_var_groups:
+            util_block.external_var_info_list.append(
+                ExternalVarInfo(
+                    exactly_number=1,
+                    Boolean_vars=sorted_boolean_var_list,
+                    UB=len(sorted_boolean_var_list),
+                    LB=1,
+                )
+            )
+            reformulation_summary.append(
+                [
+                    1,
+                    len(sorted_boolean_var_list),
+                    [boolean_var.name for boolean_var in sorted_boolean_var_list],
                 ]
-                util_block.external_var_info_list.append(
-                    ExternalVarInfo(
-                        exactly_number=1,
-                        Boolean_vars=sorted_boolean_var_list,
-                        UB=len(sorted_boolean_var_list),
-                        LB=1,
-                    )
-                )
-                reformulation_summary.append(
-                    [
-                        1,
-                        len(sorted_boolean_var_list),
-                        [boolean_var.name for boolean_var in sorted_boolean_var_list],
-                    ]
-                )
+            )
+
         config.logger.info("Reformulation Summary:")
         config.logger.info("  Index | Ext Var | LB | UB | Associated Boolean Vars")
         for idx, row in enumerate(reformulation_summary):
@@ -364,10 +600,33 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
             external_var_info.exactly_number
             for external_var_info in util_block.external_var_info_list
         )
-        if self.number_of_external_variables != len(config.starting_point):
-            raise ValueError(
-                "The length of the provided starting point doesn't equal the number of disjunctions."
+        if config.starting_point is None:
+            self.current_point = self._infer_starting_point(
+                util_block.external_var_info_list, config
             )
+            config.logger.info(
+                f"Inferred starting point for external variables: {self.current_point}"
+            )
+        else:
+            starting_point = tuple(config.starting_point)
+            if self.number_of_external_variables != len(starting_point):
+                raise ValueError(
+                    "The length of the provided starting point doesn't equal the number of disjunctions."
+                )
+            for idx, (val, ext_info) in enumerate(
+                zip(starting_point, util_block.external_var_info_list)
+            ):
+                if (
+                    type(val) in native_logical_types
+                    or not isinstance(val, Integral)
+                    or val < ext_info.LB
+                    or val > ext_info.UB
+                ):
+                    raise ValueError(
+                        f"Starting point value {val!r} at index {idx} must be an "
+                        f"integer in [{ext_info.LB}, {ext_info.UB}]."
+                    )
+            self.current_point = tuple(int(val) for val in starting_point)
 
     def fix_disjunctions_with_external_var(self, external_var_values_list):
         """
