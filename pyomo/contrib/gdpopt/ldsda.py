@@ -10,6 +10,8 @@
 from collections import namedtuple
 import enum
 import itertools as it
+import math
+import numbers
 import traceback
 from pyomo.common.config import document_kwargs_from_configdict
 from pyomo.common.errors import InfeasibleConstraintException
@@ -33,10 +35,19 @@ from pyomo.contrib.gdpopt.config_options import (
 from pyomo.contrib.gdpopt.nlp_initialization import restore_vars_to_original_values
 from pyomo.contrib.gdpopt.util import SuppressInfeasibleWarning, get_main_elapsed_time
 from pyomo.contrib.satsolver.satsolver import satisfiable
-from pyomo.core import minimize, Suffix, TransformationFactory, Objective, value
+from pyomo.core import (
+    Constraint,
+    Objective,
+    Suffix,
+    TransformationFactory,
+    Var,
+    minimize,
+    value,
+)
 from pyomo.opt import SolverFactory
 from pyomo.opt import TerminationCondition as tc
 from pyomo.core.expr.logical_expr import ExactlyExpression
+from pyomo.util.vars_from_expressions import get_vars_from_components
 
 
 class DirectionNorm(str, enum.Enum):
@@ -217,13 +228,260 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         """
         return self.reached_iteration_limit(config) or self.reached_time_limit(config)
 
+    @staticmethod
+    def _is_finite_real(val):
+        return (
+            val is not None
+            and not isinstance(val, bool)
+            and isinstance(val, numbers.Real)
+            and math.isfinite(val)
+        )
+
+    @staticmethod
+    def _is_non_nan_real(val):
+        return (
+            val is not None
+            and not isinstance(val, bool)
+            and isinstance(val, numbers.Real)
+            and not math.isnan(val)
+        )
+
+    @staticmethod
+    def _value_in_discrete_domain(val, domain, int_tol):
+        """Return True if numeric ``val`` lies within ``int_tol`` of a point in
+        discrete Pyomo ``domain``."""
+        if domain is None:
+            return True
+        if val in domain:
+            return True
+        for r in domain.ranges():
+            if r.step == 0:
+                if r.start is not None and abs(val - r.start) <= int_tol:
+                    return True
+            else:
+                origin = (
+                    r.start
+                    if r.start is not None
+                    else (r.end if r.end is not None else 0)
+                )
+                k = round((val - origin) / r.step)
+                cand = origin + k * r.step
+                if abs(val - cand) <= int_tol and cand in r:
+                    return True
+        if domain.isfinite() and len(domain) <= 1000:
+            for d in domain:
+                if (
+                    d is not None
+                    and not isinstance(d, bool)
+                    and isinstance(d, numbers.Real)
+                    and math.isfinite(d)
+                    and abs(val - float(d)) <= int_tol
+                ):
+                    return True
+        return False
+
+    @staticmethod
+    def _interval_intersects_discrete_domain(lb, ub, domain, var_tol, int_tol):
+        """Return True if ``[lb - var_tol, ub + var_tol]`` contains at least
+        one point of discrete Pyomo ``domain``."""
+        if domain is None:
+            return True
+        lo_bound = (
+            float(lb) - var_tol if lb is not None and math.isfinite(lb) else -math.inf
+        )
+        hi_bound = (
+            float(ub) + var_tol if ub is not None and math.isfinite(ub) else math.inf
+        )
+        if lo_bound > hi_bound:
+            return False
+        for r in domain.ranges():
+            if r.step == 0:
+                if r.start is not None and lo_bound <= r.start <= hi_bound:
+                    return True
+            else:
+                step = abs(r.step)
+                raw_lo, raw_hi = (r.start, r.end) if r.step > 0 else (r.end, r.start)
+                r_lo = float(raw_lo) if raw_lo is not None else -math.inf
+                r_hi = float(raw_hi) if raw_hi is not None else math.inf
+                eff_lo = max(lo_bound, r_lo)
+                eff_hi = min(hi_bound, r_hi)
+                if eff_lo > eff_hi + int_tol:
+                    continue
+                if not math.isfinite(eff_lo) or not math.isfinite(eff_hi):
+                    return True
+                origin = (
+                    r.start
+                    if r.start is not None
+                    else (r.end if r.end is not None else 0)
+                )
+                k_min = math.ceil((eff_lo - origin - int_tol) / step)
+                k_max = math.floor((eff_hi - origin + int_tol) / step)
+                for k in range(k_min, min(k_max + 1, k_min + 3)):
+                    cand = origin + k * step
+                    if cand in r and lo_bound <= cand <= hi_bound + int_tol:
+                        return True
+        if domain.isfinite() and len(domain) <= 1000:
+            for d in domain:
+                if (
+                    d is not None
+                    and not isinstance(d, bool)
+                    and isinstance(d, numbers.Real)
+                    and math.isfinite(d)
+                    and lo_bound <= float(d) <= hi_bound
+                ):
+                    return True
+        return False
+
+    def _evaluate_zero_dof_subproblem(
+        self, subproblem, external_var_value, search_type, config
+    ):
+        """
+        Directly evaluate a preprocessed subproblem when all variables in
+        active constraints and objectives are fixed (0 degrees of freedom).
+
+        Verifies variable bounds, discrete domains, and active constraint
+        feasibility before accepting the evaluated objective. Returns
+        ``(primal_improved, obj_val)`` when feasible, ``(False, None)`` when
+        infeasible, or ``None`` when at least one active variable remains
+        unfixed or uninitialized (or when there is not exactly one active
+        objective).
+        """
+        active_vars = list(
+            get_vars_from_components(
+                subproblem,
+                ctype=(Constraint, Objective),
+                active=True,
+                descend_into=True,
+            )
+        )
+        if any(not v.fixed or v.value is None for v in active_vars):
+            return None
+
+        objs = list(
+            subproblem.component_data_objects(Objective, active=True, descend_into=True)
+        )
+        if len(objs) != 1:
+            return None
+
+        var_tol = config.variable_tolerance
+        int_tol = config.integer_tolerance
+        vars_to_check = []
+        seen_var_ids = set()
+        for v in active_vars:
+            vid = id(v)
+            if vid not in seen_var_ids:
+                seen_var_ids.add(vid)
+                vars_to_check.append(v)
+        for v in subproblem.component_data_objects(Var, active=True, descend_into=True):
+            vid = id(v)
+            if vid not in seen_var_ids:
+                seen_var_ids.add(vid)
+                vars_to_check.append(v)
+
+        for v in vars_to_check:
+            if v.fixed:
+                if v.value is None:
+                    continue
+                val = v.value
+                if isinstance(val, bool):
+                    if not v.is_binary():
+                        return False, None
+                    val = float(val)
+                elif not self._is_finite_real(val):
+                    return False, None
+                else:
+                    val = float(val)
+                if v.lb is not None and not (val >= v.lb - var_tol):
+                    return False, None
+                if v.ub is not None and not (val <= v.ub + var_tol):
+                    return False, None
+                if v.is_binary() or v.is_integer():
+                    rounded = round(val)
+                    if abs(val - rounded) > int_tol or rounded not in v.domain:
+                        return False, None
+                elif v.domain is not None and v.domain.isdiscrete():
+                    if not self._value_in_discrete_domain(val, v.domain, int_tol):
+                        return False, None
+            else:
+                if (
+                    v.lb is not None
+                    and v.ub is not None
+                    and not (v.lb <= v.ub + var_tol)
+                ):
+                    return False, None
+                if (
+                    v.is_binary()
+                    or v.is_integer()
+                    or (v.domain is not None and v.domain.isdiscrete())
+                ):
+                    if not self._interval_intersects_discrete_domain(
+                        v.lb, v.ub, v.domain, var_tol, int_tol
+                    ):
+                        return False, None
+
+        tol = config.constraint_tolerance
+        for con in subproblem.component_data_objects(
+            Constraint, active=True, descend_into=True
+        ):
+            try:
+                body_val = value(con.body, exception=False)
+                lb_val = (
+                    value(con.lower, exception=False) if con.lower is not None else None
+                )
+                ub_val = (
+                    value(con.upper, exception=False) if con.upper is not None else None
+                )
+            except (
+                ValueError,
+                ZeroDivisionError,
+                OverflowError,
+                ArithmeticError,
+                TypeError,
+            ):
+                return False, None
+            if not self._is_finite_real(body_val):
+                return False, None
+            if con.lower is not None and (
+                not self._is_non_nan_real(lb_val) or not (body_val >= lb_val - tol)
+            ):
+                return False, None
+            if con.upper is not None and (
+                not self._is_non_nan_real(ub_val) or not (body_val <= ub_val + tol)
+            ):
+                return False, None
+
+        try:
+            obj_val = value(objs[0], exception=False)
+        except (
+            ValueError,
+            ZeroDivisionError,
+            OverflowError,
+            ArithmeticError,
+            TypeError,
+        ):
+            return False, None
+        if not self._is_finite_real(obj_val):
+            return False, None
+        obj_val = float(obj_val)
+        primal_improved = self._update_bounds_after_solve(
+            search_type,
+            primal=obj_val,
+            logger=config.logger,
+            current_point=external_var_value,
+        )
+        if primal_improved:
+            self.update_incumbent(subproblem.component(self.original_util_block.name))
+            return True, obj_val
+        return False, obj_val
+
     def _solve_GDP_subproblem(self, external_var_value, search_type, config):
         """
         Solve the GDP subproblem with disjunctions fixed according to the external variable values.
 
         This method fixes the Boolean variables based on the `external_var_value`,
-        applies necessary transformations (BigM, FBBT), and solves the resulting
-        MINLP/NLP using the configured solver.
+        applies necessary transformations (BigM, FBBT), directly evaluates 0-DOF
+        fixed subproblems, and solves remaining MINLP/NLP subproblems using the
+        configured solver.
 
         Parameters
         ----------
@@ -256,9 +514,25 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
                 TransformationFactory('contrib.propagate_fixed_vars').apply_to(
                     subproblem
                 )
-                TransformationFactory(
-                    'contrib.deactivate_trivial_constraints'
-                ).apply_to(subproblem, tmp=False, ignore_infeasible=False)
+                zero_dof_result = self._evaluate_zero_dof_subproblem(
+                    subproblem, external_var_value, search_type, config
+                )
+                if zero_dof_result is not None:
+                    return zero_dof_result
+                trivial_kwargs = {'tmp': False, 'ignore_infeasible': False}
+                if config.constraint_tolerance > 0:
+                    trivial_kwargs['tolerance'] = config.constraint_tolerance
+                try:
+                    TransformationFactory(
+                        'contrib.deactivate_trivial_constraints'
+                    ).apply_to(subproblem, **trivial_kwargs)
+                except (ZeroDivisionError, OverflowError):
+                    return False, None
+                zero_dof_result = self._evaluate_zero_dof_subproblem(
+                    subproblem, external_var_value, search_type, config
+                )
+                if zero_dof_result is not None:
+                    return zero_dof_result
             except InfeasibleConstraintException:
                 return False, None
             minlp_args = dict(config.minlp_solver_args)
