@@ -10,6 +10,8 @@
 from collections import namedtuple
 import enum
 import itertools as it
+import math
+import numbers
 import traceback
 from pyomo.common.config import document_kwargs_from_configdict
 from pyomo.common.errors import InfeasibleConstraintException
@@ -33,7 +35,14 @@ from pyomo.contrib.gdpopt.config_options import (
 from pyomo.contrib.gdpopt.nlp_initialization import restore_vars_to_original_values
 from pyomo.contrib.gdpopt.util import SuppressInfeasibleWarning, get_main_elapsed_time
 from pyomo.contrib.satsolver.satsolver import satisfiable
-from pyomo.core import minimize, Suffix, TransformationFactory, Objective, value
+from pyomo.core import (
+    maximize,
+    minimize,
+    Suffix,
+    TransformationFactory,
+    Objective,
+    value,
+)
 from pyomo.opt import SolverFactory
 from pyomo.opt import TerminationCondition as tc
 from pyomo.core.expr.logical_expr import ExactlyExpression
@@ -217,6 +226,15 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         """
         return self.reached_iteration_limit(config) or self.reached_time_limit(config)
 
+    @staticmethod
+    def _is_finite_real(val):
+        return (
+            val is not None
+            and not isinstance(val, bool)
+            and isinstance(val, numbers.Real)
+            and math.isfinite(val)
+        )
+
     def _solve_GDP_subproblem(self, external_var_value, search_type, config):
         """
         Solve the GDP subproblem with disjunctions fixed according to the external variable values.
@@ -268,13 +286,24 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
                 minlp_args['add_options'] = minlp_args.get('add_options', [])
                 minlp_args['add_options'].append('option reslim=%s;' % remaining)
             result = SolverFactory(config.minlp_solver).solve(subproblem, **minlp_args)
+            self._last_subproblem_primal = None
             primal_improved = self._handle_subproblem_result(
                 result, subproblem, external_var_value, config, search_type
             )
-            # Only retrieve primal_bound if the solve succeeded; otherwise return None
-            if primal_improved:
-                obj = next(subproblem.component_data_objects(Objective, active=True))
-                primal_bound = value(obj)
+            # Retrieve the converged objective value even when it did not
+            # strictly improve the incumbent so neighbor_search can evaluate
+            # ties against earlier improving neighbors. Prefer the validated
+            # solver-reported primal bound for both improving and non-improving
+            # solves so unloaded limit solves cannot leak stale variable values
+            # and all neighbors use a consistent objective source.
+            if self._last_subproblem_primal is not None:
+                primal_bound = self._last_subproblem_primal
+            elif primal_improved:
+                obj = next(
+                    subproblem.component_data_objects(Objective, active=True), None
+                )
+                obj_val = value(obj, exception=False) if obj is not None else None
+                primal_bound = float(obj_val) if self._is_finite_real(obj_val) else None
             else:
                 primal_bound = None
         return primal_improved, primal_bound
@@ -460,8 +489,10 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         Evaluate immediate neighbors of the current point to find a better solution.
 
         Iterates through all search directions, generates neighbors, and solves
-        their subproblems. Uses a tie-breaking mechanism favoring points farther
-        away (Euclidean distance) if objective values are within tolerance.
+        their subproblems. Uses an order-independent, sense-aware, scale-invariant
+        relative tolerance (``config.bound_tolerance * max(|best_obj|, |cand_obj|)``)
+        to break ties in favor of points farther away in Euclidean distance.
+        Exact ``0 == 0`` ties are preserved via ``<=``.
 
         Parameters
         ----------
@@ -474,57 +505,65 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
             True if the current point is locally optimal (no better neighbor found),
             False if a better neighbor was found (current point updated).
         """
-        locally_optimal = True
-        best_neighbor = None
+        is_min = self.objective_sense != maximize
+        incumbent_before = self.UB if is_min else self.LB
+        rel_tol = config.bound_tolerance
+        if not self._is_finite_real(rel_tol) or rel_tol < 0:
+            raise ValueError(
+                "bound_tolerance must be a finite non-negative number, "
+                f"got {rel_tol!r}."
+            )
+
         self.best_direction = None  # reset best direction
-        fmin = float('inf')  # Initialize the best objective value
-        best_dist = 0  # Initialize the best distance
-        abs_tol = (
-            config.integer_tolerance
-        )  # Use integer_tolerance for objective comparison
 
-        # Loop through all possible directions (neighbors)
+        def _is_better_than_incumbent(obj_val):
+            if not self._is_finite_real(incumbent_before):
+                return True
+            return obj_val < incumbent_before if is_min else obj_val > incumbent_before
+
+        # Evaluate all valid neighbors and collect finite candidate results.
+        candidates = []
         for direction in self.directions:
-            # Generate a neighbor point by applying the direction to the current point
             neighbor = tuple(map(sum, zip(self.current_point, direction)))
+            if not self._check_valid_neighbor(neighbor):
+                continue
 
-            # Check if the neighbor is valid
-            if self._check_valid_neighbor(neighbor):
-                # Solve the subproblem for this neighbor
-                primal_improved, primal_bound = self._solve_GDP_subproblem(
-                    neighbor, SearchPhase.NEIGHBOR, config
-                )
+            primal_improved, primal_bound = self._solve_GDP_subproblem(
+                neighbor, SearchPhase.NEIGHBOR, config
+            )
+            if not self._is_finite_real(primal_bound):
+                continue
+            primal_val = float(primal_bound)
+            if not primal_improved and not _is_better_than_incumbent(primal_val):
+                continue
+            dist = sum((x - y) ** 2 for x, y in zip(neighbor, self.current_point))
+            candidates.append(
+                (primal_val, dist, neighbor, direction, bool(primal_improved))
+            )
 
-                if primal_improved:
-                    locally_optimal = False
+        improving = [c for c in candidates if c[4]]
+        if not improving:
+            return True
 
-                    # --- Tiebreaker Logic ---
-                    if abs(fmin - primal_bound) < abs_tol:
-                        # Calculate the squared Euclidean distance from the current point
-                        dist = sum(
-                            (x - y) ** 2 for x, y in zip(neighbor, self.current_point)
-                        )
-
-                        # Update the best neighbor if this one is farther away
-                        if dist > best_dist:
-                            best_neighbor = neighbor
-                            self.best_direction = direction
-                            best_dist = dist  # Update the best distance
-                    else:
-                        # Standard improvement logic: update if the objective is better
-                        fmin = primal_bound  # Update the best objective value
-                        best_neighbor = neighbor  # Update the best neighbor
-                        self.best_direction = direction  # Update the best direction
-                        best_dist = sum(
-                            (x - y) ** 2 for x, y in zip(neighbor, self.current_point)
-                        )
-                    # --- End of Tiebreaker Logic ---
-
-        # Move to the best neighbor if an improvement was found
-        if not locally_optimal:
-            self.current_point = best_neighbor
-
-        return locally_optimal
+        # Select best observed objective among strictly improving neighbors
+        # without order-dependent drift, then break ties within relative
+        # tolerance in favor of larger Euclidean distance (and better objective
+        # at equal distance).
+        best_obj = (
+            min(c[0] for c in improving) if is_min else max(c[0] for c in improving)
+        )
+        tied = [
+            c
+            for c in candidates
+            if c[0] == best_obj
+            or abs(c[0] - best_obj) <= rel_tol * max(abs(best_obj), abs(c[0]))
+        ]
+        # Prefer larger dist, then better objective value (preserving direction
+        # order on exact equal (dist, obj) ties).
+        winner = max(tied, key=lambda c: (c[1], -c[0] if is_min else c[0]))
+        self.current_point = winner[2]
+        self.best_direction = winner[3]
+        return False
 
     def line_search(self, config):
         """
@@ -581,6 +620,7 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
             True if the result improved the current best primal bound,
             False otherwise.
         """
+        self._last_subproblem_primal = None
         if subproblem_result is None:
             return False
         if subproblem_result.solver.termination_condition in {
@@ -597,9 +637,11 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
                 if self.objective_sense == minimize
                 else subproblem_result.problem.lower_bound
             )
+            if self._is_finite_real(primal_bound):
+                self._last_subproblem_primal = float(primal_bound)
             primal_improved = self._update_bounds_after_solve(
                 search_type,
-                primal=primal_bound,
+                primal=self._last_subproblem_primal,
                 logger=config.logger,
                 current_point=external_var_value,
             )
