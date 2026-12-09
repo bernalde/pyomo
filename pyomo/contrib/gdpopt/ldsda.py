@@ -10,6 +10,8 @@
 from collections import namedtuple
 import enum
 import itertools as it
+import math
+import numbers
 import traceback
 from pyomo.common.config import document_kwargs_from_configdict
 from pyomo.common.errors import InfeasibleConstraintException
@@ -33,7 +35,16 @@ from pyomo.contrib.gdpopt.config_options import (
 from pyomo.contrib.gdpopt.nlp_initialization import restore_vars_to_original_values
 from pyomo.contrib.gdpopt.util import SuppressInfeasibleWarning, get_main_elapsed_time
 from pyomo.contrib.satsolver.satsolver import satisfiable
-from pyomo.core import minimize, Suffix, TransformationFactory, Objective, value
+from pyomo.core import (
+    Block,
+    Objective,
+    Suffix,
+    TransformationFactory,
+    Var,
+    minimize,
+    value,
+)
+from pyomo.gdp import Disjunct, Disjunction
 from pyomo.opt import SolverFactory
 from pyomo.opt import TerminationCondition as tc
 from pyomo.core.expr.logical_expr import ExactlyExpression
@@ -217,13 +228,231 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         """
         return self.reached_iteration_limit(config) or self.reached_time_limit(config)
 
+    @staticmethod
+    def _iter_reachable_containers(root):
+        """
+        Yield active containers reachable under the current fixed disjunct
+        state, descending into active ``Block``s and only recursing into active
+        ``Disjunct``s whose ``indicator_var`` is fixed to ``True``.
+        """
+        stack = [root]
+        while stack:
+            container = stack.pop()
+            yield container
+            for blk in container.component_data_objects(
+                Block, active=True, descend_into=False
+            ):
+                if blk is not container:
+                    stack.append(blk)
+            for dj in container.component_data_objects(
+                Disjunct, active=True, descend_into=False
+            ):
+                if dj is not container and dj.indicator_var.fixed:
+                    ind_val = value(dj.indicator_var, exception=False)
+                    if ind_val is not None and bool(ind_val):
+                        stack.append(dj)
+
+    @staticmethod
+    def _sync_disjunct_indicator(dj, int_tol):
+        """
+        Synchronize a ``Disjunct``'s ``indicator_var`` and associated binary
+        variable, normalizing near-binary fixed values and validating
+        consistency and deactivated-disjunct invariants.
+        """
+        changed = False
+        ind = dj.indicator_var
+        bv = ind.get_associated_binary()
+        if bv is not None and not bv.fixed and bv.lb is not None and bv.ub is not None:
+            if bv.lb > bv.ub + int_tol:
+                raise InfeasibleConstraintException(
+                    f"Crossed bounds on binary indicator variable {bv.name}."
+                )
+            lo = math.ceil(bv.lb - int_tol)
+            hi = math.floor(bv.ub + int_tol)
+            if lo > hi or hi < 0 or lo > 1:
+                raise InfeasibleConstraintException(
+                    f"No binary integer value inside [{bv.lb}, {bv.ub}] for {bv.name}."
+                )
+            if lo == hi:
+                bv.fix(int(lo))
+                changed = True
+        if bv is not None and bv.fixed:
+            bv_val = value(bv, exception=False)
+            if (
+                bv_val is None
+                or isinstance(bv_val, bool)
+                or not isinstance(bv_val, numbers.Real)
+                or not math.isfinite(bv_val)
+            ):
+                raise InfeasibleConstraintException(
+                    f"Binary variable {bv.name} is fixed to non-finite value {bv_val!r}."
+                )
+            rounded = round(bv_val)
+            if abs(bv_val - rounded) > int_tol or rounded not in (0, 1):
+                raise InfeasibleConstraintException(
+                    f"Binary variable {bv.name} is fixed to non-binary value {bv_val!r}."
+                )
+            if bv_val != rounded:
+                bv.fix(int(rounded))
+                changed = True
+            b_bool = bool(rounded)
+            if ind.fixed:
+                ind_val = value(ind, exception=False)
+                if ind_val is None or bool(ind_val) != b_bool:
+                    raise InfeasibleConstraintException(
+                        f"Conflicting fixed values on {ind.name}."
+                    )
+            else:
+                ind.fix(b_bool)
+                changed = True
+        elif ind.fixed:
+            ind_val = value(ind, exception=False)
+            if ind_val is None:
+                raise InfeasibleConstraintException(
+                    f"Indicator variable {ind.name} is fixed without a value."
+                )
+            if bv is not None and not bv.fixed:
+                bv.fix(int(bool(ind_val)))
+                changed = True
+        if not dj.active and ind.fixed:
+            ind_val = value(ind, exception=False)
+            if ind_val is not None and bool(ind_val):
+                raise InfeasibleConstraintException(
+                    f"Deactivated disjunct {dj.name} has indicator_var fixed True."
+                )
+        return changed
+
+    def _sync_and_propagate_disjunctions(self, subproblem, int_tol):
+        """Run one reachable pass of binary-bound fixing, indicator syncing, and
+        XOR/non-XOR disjunction complement propagation."""
+        changed = False
+        for container in self._iter_reachable_containers(subproblem):
+            for v in container.component_data_objects(
+                Var, active=True, descend_into=False
+            ):
+                if not v.is_binary() or v.fixed:
+                    continue
+                if v.lb is not None and v.ub is not None:
+                    if v.lb > v.ub + int_tol:
+                        raise InfeasibleConstraintException(
+                            f"Crossed bounds on binary variable {v.name}."
+                        )
+                    lo = math.ceil(v.lb - int_tol)
+                    hi = math.floor(v.ub + int_tol)
+                    if lo > hi or hi < 0 or lo > 1:
+                        raise InfeasibleConstraintException(
+                            f"No binary integer value inside [{v.lb}, {v.ub}] "
+                            f"for {v.name}."
+                        )
+                    if lo == hi:
+                        v.fix(int(lo))
+                        changed = True
+
+            for dj in container.component_data_objects(
+                Disjunct, active=None, descend_into=False
+            ):
+                if dj is container:
+                    continue
+                if self._sync_disjunct_indicator(dj, int_tol):
+                    changed = True
+
+            for disj in container.component_data_objects(
+                Disjunction, active=True, descend_into=False
+            ):
+                true_disjs = []
+                unfixed_active = []
+                unfixed_all = []
+                for dj in disj.disjuncts:
+                    if self._sync_disjunct_indicator(dj, int_tol):
+                        changed = True
+                    ind = dj.indicator_var
+                    if ind.fixed:
+                        ind_val = value(ind, exception=False)
+                        if ind_val is not None and bool(ind_val):
+                            true_disjs.append(dj)
+                    else:
+                        unfixed_all.append(dj)
+                        if dj.active:
+                            unfixed_active.append(dj)
+                if disj.xor and len(true_disjs) > 1:
+                    raise InfeasibleConstraintException(
+                        f"Multiple disjuncts fixed True in XOR disjunction {disj.name}."
+                    )
+                if disj.xor and len(true_disjs) == 1:
+                    for dj in unfixed_all:
+                        dj.indicator_var.fix(False)
+                        bv = dj.indicator_var.get_associated_binary()
+                        if bv is not None and not bv.fixed:
+                            bv.fix(0)
+                        changed = True
+                elif len(true_disjs) == 0 and len(unfixed_active) == 0:
+                    raise InfeasibleConstraintException(
+                        f"All disjuncts fixed False in disjunction {disj.name}."
+                    )
+                elif len(true_disjs) == 0 and len(unfixed_active) == 1:
+                    sole = unfixed_active[0]
+                    sole.indicator_var.fix(True)
+                    bv = sole.indicator_var.get_associated_binary()
+                    if bv is not None and not bv.fixed:
+                        bv.fix(1)
+                    changed = True
+        return changed
+
+    def _all_reachable_disjuncts_fixed(self, subproblem):
+        """Return True iff every reachable active Disjunct and every disjunct in
+        every reachable active Disjunction has a valid fixed indicator."""
+
+        def _has_valid_fixed_indicator(dj):
+            ind = dj.indicator_var
+            if not ind.fixed or value(ind, exception=False) is None:
+                return False
+            bv = ind.get_associated_binary()
+            if bv is not None and value(bv, exception=False) is None:
+                return False
+            return True
+
+        for container in self._iter_reachable_containers(subproblem):
+            for dj in container.component_data_objects(
+                Disjunct, active=True, descend_into=False
+            ):
+                if dj is not container and not _has_valid_fixed_indicator(dj):
+                    return False
+            for disj in container.component_data_objects(
+                Disjunction, active=True, descend_into=False
+            ):
+                for dj in disj.disjuncts:
+                    if not _has_valid_fixed_indicator(dj):
+                        return False
+        return True
+
+    def _propagate_fixed_disjuncts(self, subproblem, config):
+        """
+        Propagate fixed binary and Boolean indicators across reachable active
+        disjunctions (both XOR and non-XOR) and linearized logical constraints.
+
+        Runs logical/complement propagation first so already-fixed subproblems
+        avoid an extra FBBT pass, invoking FBBT only when at least one
+        reachable disjunct remains unfixed. Returns True if ``gdp.fix_disjuncts``
+        can be applied safely, False if ``gdp.bigm`` fallback is needed.
+        """
+        int_tol = config.integer_tolerance
+        while True:
+            while self._sync_and_propagate_disjunctions(subproblem, int_tol):
+                pass
+            if self._all_reachable_disjuncts_fixed(subproblem):
+                return True
+            fbbt(subproblem, integer_tol=int_tol)
+            if not self._sync_and_propagate_disjunctions(subproblem, int_tol):
+                return self._all_reachable_disjuncts_fixed(subproblem)
+
     def _solve_GDP_subproblem(self, external_var_value, search_type, config):
         """
         Solve the GDP subproblem with disjunctions fixed according to the external variable values.
 
         This method fixes the Boolean variables based on the `external_var_value`,
-        applies necessary transformations (BigM, FBBT), and solves the resulting
-        MINLP/NLP using the configured solver.
+        applies necessary transformations (``gdp.fix_disjuncts`` when all
+        reachable disjuncts are fixed, else ``gdp.bigm``, plus FBBT), and
+        solves the resulting MINLP/NLP using the configured solver.
 
         Parameters
         ----------
@@ -250,7 +479,13 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
 
         with SuppressInfeasibleWarning():
             try:
-                TransformationFactory('gdp.bigm').apply_to(subproblem)
+                all_disjuncts_fixed = self._propagate_fixed_disjuncts(
+                    subproblem, config
+                )
+                if all_disjuncts_fixed:
+                    TransformationFactory('gdp.fix_disjuncts').apply_to(subproblem)
+                else:
+                    TransformationFactory('gdp.bigm').apply_to(subproblem)
                 fbbt(subproblem, integer_tol=config.integer_tolerance)
                 TransformationFactory('contrib.detect_fixed_vars').apply_to(subproblem)
                 TransformationFactory('contrib.propagate_fixed_vars').apply_to(
