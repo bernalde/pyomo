@@ -10,9 +10,11 @@
 from collections import namedtuple
 import enum
 import itertools as it
+import math
+import numbers
 import traceback
 from pyomo.common.config import document_kwargs_from_configdict
-from pyomo.common.errors import InfeasibleConstraintException
+from pyomo.common.errors import ApplicationError, InfeasibleConstraintException
 from pyomo.contrib.fbbt.fbbt import fbbt
 from pyomo.contrib.gdpopt.algorithm_base_class import _GDPoptAlgorithm
 from pyomo.contrib.gdpopt.create_oa_subproblems import (
@@ -33,10 +35,23 @@ from pyomo.contrib.gdpopt.config_options import (
 from pyomo.contrib.gdpopt.nlp_initialization import restore_vars_to_original_values
 from pyomo.contrib.gdpopt.util import SuppressInfeasibleWarning, get_main_elapsed_time
 from pyomo.contrib.satsolver.satsolver import satisfiable
-from pyomo.core import minimize, Suffix, TransformationFactory, Objective, value
-from pyomo.opt import SolverFactory
+from pyomo.core import (
+    Block,
+    Constraint,
+    Objective,
+    Suffix,
+    TransformationFactory,
+    Var,
+    minimize,
+    value,
+)
+from pyomo.gdp import Disjunct
+from pyomo.opt import SolverFactory, SolverStatus
 from pyomo.opt import TerminationCondition as tc
+from pyomo.opt.results.container import undefined
 from pyomo.core.expr.logical_expr import ExactlyExpression
+from pyomo.repn.standard_repn import generate_standard_repn
+from pyomo.util.vars_from_expressions import get_vars_from_components
 
 
 class DirectionNorm(str, enum.Enum):
@@ -217,13 +232,265 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         """
         return self.reached_iteration_limit(config) or self.reached_time_limit(config)
 
+    _OPTIMAL_SUBPROBLEM_TERMINATIONS = frozenset(
+        {tc.optimal, tc.globallyOptimal, tc.locallyOptimal}
+    )
+    _VALID_SUBPROBLEM_TERMINATIONS = _OPTIMAL_SUBPROBLEM_TERMINATIONS | frozenset(
+        {tc.feasible, tc.maxTimeLimit, tc.maxIterations, tc.maxEvaluations}
+    )
+
+    @staticmethod
+    def _is_finite_real(val):
+        return (
+            val is not None
+            and not isinstance(val, bool)
+            and isinstance(val, numbers.Real)
+            and math.isfinite(val)
+        )
+
+    @staticmethod
+    def _is_non_nan_real(val):
+        return (
+            val is not None
+            and not isinstance(val, bool)
+            and isinstance(val, numbers.Real)
+            and not math.isnan(val)
+        )
+
+    @staticmethod
+    def _value_in_discrete_domain(val, domain, int_tol):
+        """Return True if numeric ``val`` lies within ``int_tol`` of a point in
+        discrete Pyomo ``domain``."""
+        if domain is None:
+            return True
+        if val in domain:
+            return True
+        for r in domain.ranges():
+            if r.step == 0:
+                if r.start is not None and abs(val - r.start) <= int_tol:
+                    return True
+            else:
+                origin = (
+                    r.start
+                    if r.start is not None
+                    else (r.end if r.end is not None else 0)
+                )
+                k = round((val - origin) / r.step)
+                cand = origin + k * r.step
+                if abs(val - cand) <= int_tol and cand in r:
+                    return True
+        if domain.isfinite() and len(domain) <= 1000:
+            for d in domain:
+                if (
+                    d is not None
+                    and not isinstance(d, bool)
+                    and isinstance(d, numbers.Real)
+                    and math.isfinite(d)
+                    and abs(val - float(d)) <= int_tol
+                ):
+                    return True
+        return False
+
+    @staticmethod
+    def _is_linear_subproblem(subproblem):
+        """Return True iff every active Constraint and Objective is linear."""
+        for con in subproblem.component_data_objects(
+            Constraint, active=True, descend_into=(Block, Disjunct)
+        ):
+            if not generate_standard_repn(
+                con.body, compute_values=False, quadratic=False
+            ).is_linear():
+                return False
+        for obj in subproblem.component_data_objects(
+            Objective, active=True, descend_into=(Block, Disjunct)
+        ):
+            if not generate_standard_repn(
+                obj.expr, compute_values=False, quadratic=False
+            ).is_linear():
+                return False
+        return True
+
+    def _compute_warm_start_updates(self, subproblem):
+        """
+        Compute clamped incumbent warm-start updates for unfixed active
+        continuous variables on ``subproblem`` without mutating ``subproblem``.
+        """
+        if self.incumbent_continuous_soln is None or self.original_util_block is None:
+            return []
+        sub_util = subproblem.component(self.original_util_block.local_name)
+        if sub_util is None or not hasattr(sub_util, 'algebraic_variable_list'):
+            return []
+        alg_vars = sub_util.algebraic_variable_list
+        if len(alg_vars) != len(self.incumbent_continuous_soln):
+            return []
+        active_var_ids = {
+            id(v)
+            for v in get_vars_from_components(
+                subproblem,
+                ctype=(Constraint, Objective),
+                active=True,
+                descend_into=(Block, Disjunct),
+            )
+        }
+        updates = []
+        for var, soln in zip(alg_vars, self.incumbent_continuous_soln):
+            if (
+                id(var) not in active_var_ids
+                or var.fixed
+                or not var.is_continuous()
+                or not self._is_finite_real(soln)
+            ):
+                continue
+            lb = float(var.lb) if self._is_finite_real(var.lb) else None
+            ub = float(var.ub) if self._is_finite_real(var.ub) else None
+            if lb is not None and ub is not None and lb > ub:
+                continue
+            val = float(soln)
+            if lb is not None:
+                val = max(val, lb)
+            if ub is not None:
+                val = min(val, ub)
+            if var.value != val:
+                updates.append((var, val))
+        return updates
+
+    def _has_usable_subproblem_solution(self, result, subproblem, config):
+        """
+        Return True if ``result`` represents a usable solved subproblem so
+        cold-start retry is not needed.
+
+        Clean optimal terminations require a finite solver bound or finite
+        active objective value; degraded optimal exits (non-ok solver status,
+        ``solved to acceptable level``, or ``feasible point for square problem``)
+        and limit/feasible terminations additionally require a feasible loaded
+        iterate within tolerances.
+        """
+        if result is None:
+            return False
+        term = result.solver.termination_condition
+        if term not in self._VALID_SUBPROBLEM_TERMINATIONS:
+            return False
+        primal_bound = (
+            result.problem.upper_bound
+            if self.objective_sense == minimize
+            else result.problem.lower_bound
+        )
+        has_finite_bound = self._is_finite_real(primal_bound)
+        if term in self._OPTIMAL_SUBPROBLEM_TERMINATIONS:
+            if not has_finite_bound:
+                obj = next(
+                    subproblem.component_data_objects(
+                        Objective, active=True, descend_into=(Block, Disjunct)
+                    ),
+                    None,
+                )
+                if obj is None:
+                    return False
+                try:
+                    obj_val = value(obj, exception=False)
+                except (ValueError, ZeroDivisionError, OverflowError, ArithmeticError):
+                    return False
+                if not self._is_finite_real(obj_val):
+                    return False
+            status = getattr(result.solver, 'status', None)
+            msg = str(getattr(result.solver, 'message', '') or '').lower()
+            degraded_optimal = (
+                status not in (None, undefined, SolverStatus.ok)
+                or 'solved to acceptable level' in msg
+                or 'feasible point for square problem' in msg
+            )
+            if not degraded_optimal:
+                return True
+        elif not has_finite_bound:
+            return False
+
+        var_tol = config.variable_tolerance
+        int_tol = config.integer_tolerance
+        for v in get_vars_from_components(
+            subproblem,
+            ctype=(Constraint, Objective),
+            active=True,
+            descend_into=(Block, Disjunct),
+        ):
+            val = v.value
+            if isinstance(val, bool):
+                if not v.is_binary():
+                    return False
+                val = float(val)
+            elif not self._is_finite_real(val):
+                return False
+            else:
+                val = float(val)
+            if v.lb is not None:
+                lb_tol = (
+                    var_tol * max(1.0, abs(v.lb)) if math.isfinite(v.lb) else var_tol
+                )
+                if not (val >= v.lb - lb_tol):
+                    return False
+            if v.ub is not None:
+                ub_tol = (
+                    var_tol * max(1.0, abs(v.ub)) if math.isfinite(v.ub) else var_tol
+                )
+                if not (val <= v.ub + ub_tol):
+                    return False
+            if v.is_binary() or v.is_integer():
+                if abs(val - round(val)) > int_tol:
+                    return False
+            elif v.domain is not None and v.domain.isdiscrete():
+                if not self._value_in_discrete_domain(val, v.domain, int_tol):
+                    return False
+
+        con_tol = config.constraint_tolerance
+        for con in subproblem.component_data_objects(
+            Constraint, active=True, descend_into=(Block, Disjunct)
+        ):
+            try:
+                body_val = value(con.body, exception=False)
+                lb_val = (
+                    value(con.lower, exception=False) if con.lower is not None else None
+                )
+                ub_val = (
+                    value(con.upper, exception=False) if con.upper is not None else None
+                )
+            except (ValueError, ZeroDivisionError, OverflowError, ArithmeticError):
+                return False
+            if not self._is_finite_real(body_val):
+                return False
+            if con.lower is not None and (
+                not self._is_non_nan_real(lb_val) or not (body_val >= lb_val - con_tol)
+            ):
+                return False
+            if con.upper is not None and (
+                not self._is_non_nan_real(ub_val) or not (body_val <= ub_val + con_tol)
+            ):
+                return False
+        return True
+
+    def _build_minlp_args(self, config):
+        """Return a fresh copy of subproblem solver kwargs with remaining time limit."""
+        minlp_args = dict(config.minlp_solver_args)
+        if config.time_limit and config.minlp_solver == 'gams':
+            if (
+                getattr(getattr(self, 'timing', None), 'main_timer_start_time', None)
+                is not None
+            ):
+                elapsed = get_main_elapsed_time(self.timing)
+                remaining = max(config.time_limit - elapsed, 1)
+            else:
+                remaining = max(config.time_limit, 1)
+            minlp_args['add_options'] = list(minlp_args.get('add_options') or [])
+            minlp_args['add_options'].append('option reslim=%s;' % remaining)
+        return minlp_args
+
     def _solve_GDP_subproblem(self, external_var_value, search_type, config):
         """
         Solve the GDP subproblem with disjunctions fixed according to the external variable values.
 
         This method fixes the Boolean variables based on the `external_var_value`,
         applies necessary transformations (BigM, FBBT), and solves the resulting
-        MINLP/NLP using the configured solver.
+        MINLP/NLP using the configured solver (warm-starting nonlinear subproblems
+        from the incumbent with a single cold-start retry on failure when
+        ``config.warm_start_subproblems`` is enabled).
 
         Parameters
         ----------
@@ -261,13 +528,50 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
                 ).apply_to(subproblem, tmp=False, ignore_infeasible=False)
             except InfeasibleConstraintException:
                 return False, None
-            minlp_args = dict(config.minlp_solver_args)
-            if config.time_limit and config.minlp_solver == 'gams':
-                elapsed = get_main_elapsed_time(self.timing)
-                remaining = max(config.time_limit - elapsed, 1)
-                minlp_args['add_options'] = minlp_args.get('add_options', [])
-                minlp_args['add_options'].append('option reslim=%s;' % remaining)
-            result = SolverFactory(config.minlp_solver).solve(subproblem, **minlp_args)
+            minlp_args = self._build_minlp_args(config)
+            opt = SolverFactory(config.minlp_solver)
+            warm_updates = (
+                self._compute_warm_start_updates(subproblem)
+                if config.warm_start_subproblems
+                and not self._is_linear_subproblem(subproblem)
+                else []
+            )
+            if warm_updates:
+                var_snapshot = [
+                    (v, v.value, v.stale)
+                    for v in subproblem.component_data_objects(Var, descend_into=True)
+                ]
+                suffix_snapshot = [
+                    (s, list(s.items()))
+                    for s in subproblem.component_objects(Suffix, descend_into=True)
+                ]
+                for var, val in warm_updates:
+                    var.set_value(val, skip_validation=True)
+                try:
+                    result = opt.solve(subproblem, **minlp_args)
+                except (ApplicationError, ValueError) as err:
+                    config.logger.debug(
+                        "Warm-started LDSDA subproblem solve raised %s; "
+                        "retrying from original initialization.",
+                        err,
+                    )
+                    result = None
+
+                if not self._has_usable_subproblem_solution(result, subproblem, config):
+                    if getattr(
+                        getattr(self, 'timing', None), 'main_timer_start_time', None
+                    ) is not None and self.reached_time_limit(config):
+                        return False, None
+                    subproblem.solutions.clear()
+                    for v, orig_val, orig_stale in var_snapshot:
+                        v.set_value(orig_val, skip_validation=True)
+                        v.stale = orig_stale
+                    for s, orig_items in suffix_snapshot:
+                        s.clear()
+                        s.update(orig_items)
+                    result = opt.solve(subproblem, **self._build_minlp_args(config))
+            else:
+                result = opt.solve(subproblem, **minlp_args)
             primal_improved = self._handle_subproblem_result(
                 result, subproblem, external_var_value, config, search_type
             )
@@ -583,15 +887,10 @@ class GDP_LDSDA_Solver(_GDPoptAlgorithm):
         """
         if subproblem_result is None:
             return False
-        if subproblem_result.solver.termination_condition in {
-            tc.optimal,
-            tc.feasible,
-            tc.globallyOptimal,
-            tc.locallyOptimal,
-            tc.maxTimeLimit,
-            tc.maxIterations,
-            tc.maxEvaluations,
-        }:
+        if (
+            subproblem_result.solver.termination_condition
+            in self._VALID_SUBPROBLEM_TERMINATIONS
+        ):
             primal_bound = (
                 subproblem_result.problem.upper_bound
                 if self.objective_sense == minimize

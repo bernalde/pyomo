@@ -575,3 +575,15 @@ def _add_ldsda_configs(CONFIG):
             """,
         ),
     )
+    CONFIG.declare(
+        "warm_start_subproblems",
+        ConfigValue(
+            default=True,
+            domain=bool,
+            description=(
+                "Warm-start unfixed active continuous variables in nonlinear "
+                "LDSDA subproblems from the incumbent solution, retrying once "
+                "from original initialization if the warm-started solve fails."
+            ),
+        ),
+    )
